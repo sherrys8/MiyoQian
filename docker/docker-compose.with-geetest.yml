@@ -19,9 +19,9 @@ services:
       args:
         BUILD_COMMIT: ${BUILD_COMMIT:-}
         BUILD_DATE: ${BUILD_DATE:-}
-    # 与 GitHub Actions 发布到 GHCR 的镜像同名，本地构建与拉取更新共用同一引用。
-    # 默认走南京大学 GHCR 镜像源；若想直连官方源，在 .env 里设 MIYOUQIAN_IMAGE=ghcr.io/sherrys8/miyouqian:latest
-    image: ${MIYOUQIAN_IMAGE:-ghcr.nju.edu.cn/sherrys8/miyouqian:latest}
+    # Actions 额度不足时默认使用本地构建镜像，由 docker/update.sh 增量构建。
+    # 如以后想改为拉取预构建镜像，在 .env 里设置 MIYOUQIAN_IMAGE=ghcr.nju.edu.cn/sherrys8/miyouqian:latest
+    image: ${MIYOUQIAN_IMAGE:-miyouqian:local}
     container_name: miyouqian
     restart: unless-stopped
     init: true
