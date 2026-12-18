@@ -42,8 +42,12 @@ def send_task_push(config: dict[str, Any], lines: list[str], log_url: str = "") 
     success = False if balance_insufficient else is_task_success(lines)
     if balance_insufficient:
         title = "打码狗余额不足"
+    elif success:
+        title = "米游签任务完成"
+    elif task_result_state(lines) == "partial":
+        title = "米游签部分失败"
     else:
-        title = "米游签任务完成" if success else "米游签任务失败"
+        title = "米游签任务失败"
     return send_push(config, title, "\n".join(lines), success=success, log_url=log_url)
 
 
@@ -609,8 +613,10 @@ def _send(
 
     if provider == "dingrobot":
         require(webhook, "webhook")
-        url = signed_ding_url(webhook, secret) if secret else webhook
-        request_json(client, "POST", url, json={"msgtype": "markdown", "markdown": {"title": title, "text": build_dingtalk(title, message, success, log_url)}})
+        # 任务通知拆成两条：一条摘要、一条详细日志。兑换通知走 _send_exchange，不受影响。
+        for msg_title, text in build_dingtalk_messages(title, message, success, log_url):
+            url = signed_ding_url(webhook, secret) if secret else webhook
+            request_json(client, "POST", url, json={"msgtype": "markdown", "markdown": {"title": msg_title, "text": text}})
         return
 
     if provider == "feishubot":
@@ -892,45 +898,84 @@ def build_push_text(title: str, message: str, success: bool) -> str:
 
 DING_LOG_LIMIT = 1500
 DING_ITEM_LIMIT = 6
-DING_BAR_CELLS = 10
-DING_DOT_BY_COLOR = {
-    "#168df5": "🔵",
-    "#b83b4b": "🔴",
-    "#a86d12": "🟠",
+DING_MARK_BY_COLOR = {
+    "#168df5": "✅",
+    "#b83b4b": "❌",
+    "#a86d12": "🟡",
     "#627389": "⚪",
 }
 
 
-def build_dingtalk(title: str, message: str, success: bool, log_url: str = "") -> str:
-    """钉钉任务通知：骨架在 templates/push/dingtalk.md，不定长重复段在这里拼。"""
+def build_dingtalk_messages(title: str, message: str, success: bool, log_url: str = "") -> list[tuple[str, str]]:
+    """钉钉任务通知拆成两条：(标题, 正文)。第一条是摘要（骨架 templates/push/dingtalk.md），
+    第二条是详细日志（骨架 templates/push/dingtalk_log.md），正文超长时截断。"""
     lines = normalize_message_lines(message)
     summary = build_structured_summary(lines, success)
     sections = [build_ding_account_block(section) for section in summary["sections"]]
-    return render_template(
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    state = "success" if success else task_result_state(lines)
+    if not success and state == "success":
+        state = "failed"
+    result_mark, status_dot, status_text = DING_STATE_MARKS[state]
+    summary_text = render_template(
         "dingtalk.md",
         {
-            "result_mark": "🎉" if success else "⚠️",
-            "status_dot": "🟢" if success else "🔴",
+            "result_mark": result_mark,
+            "status_dot": status_dot,
             "title_text": title,
-            "status_text": format_status(success),
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status_text": status_text,
+            "time": now,
             "account_sections": "\n\n".join(section for section in sections if section) or "- 无账号信息",
+        },
+    )
+    log_text = render_template(
+        "dingtalk_log.md",
+        {
+            "status_dot": status_dot,
+            "title_text": title,
+            "status_text": status_text,
+            "time": now,
             "log_block": build_ding_log_block(lines, log_url),
         },
     )
+    return [(title, summary_text), (f"{title} · 详细日志", log_text)]
+
+
+DING_STATE_MARKS = {
+    "success": ("🎉", "🟢", "成功"),
+    "partial": ("⚠️", "🟡", "部分失败"),
+    "failed": ("⚠️", "🔴", "失败"),
+}
+
+
+def task_result_state(lines: list[str]) -> str:
+    """整体任务结果：success / partial / failed。
+
+    partial：确有失败项，但也完成了部分项目；一项都没成功（或打码狗余额不足）算 failed。
+    """
+    if is_task_success(lines):
+        return "success"
+    if has_damagou_balance_insufficient(lines):
+        return "failed"
+    return "partial" if count_completed_items(lines) else "failed"
+
+
+def count_completed_items(lines: list[str]) -> int:
+    total = 0
+    for section in build_structured_summary(lines, False)["sections"]:
+        for key in ("game", "cloud_game"):
+            total += int(section[key].get("success") or 0)
+        for task in section["bbs"]["tasks"]:
+            if task.get("skipped") or task.get("label") == "未执行":
+                continue
+            total += int(task.get("done") or 0)
+    return total
 
 
 def build_ding_account_block(section: dict[str, Any]) -> str:
     bbs = section["bbs"]
-    header = (
-        f"**🪙 米游币获取** {build_ding_bar(bbs['point_percent'], 0)} 🔵 "
-        f"**{bbs['actual_points']}/{bbs['possible_points']}**"
-    )
-    rows = [
-        f"- {task['name']} {build_ding_bar(task['done_percent'], task['failed_percent'])} "
-        f"{ding_dot(task['color'])} {task['label']}（{task['done']}/{task['total']}）"
-        for task in bbs["tasks"]
-    ]
+    header = f"**🪙 米游币获取** 今日 **{bbs['actual_points']}/{bbs['possible_points']}**"
+    rows = [format_ding_task(task) for task in bbs["tasks"]]
     # 仓库自带的 bbs["present"] 只要日志里含「社区签到」字样就为真，会被「游戏社区签到」误命中，
     # 这里按实际数据判断：既没有汇总行、四类任务也全部未执行时，说明本轮没跑米游币任务。
     has_bbs = bool(bbs["summary"]) or any(task["label"] != "未执行" for task in bbs["tasks"])
@@ -947,16 +992,33 @@ def build_ding_account_block(section: dict[str, Any]) -> str:
 def build_ding_result_block(icon: str, name: str, result: dict[str, Any]) -> str:
     if not result["present"]:
         return ""
-    skipped = int(result["skipped"] or 0)
-    label = f"{result['label']}（跳过 {skipped}）" if skipped else result["label"]
-    header = (
-        f"**{icon} {name}** "
-        f"{build_ding_bar(result['done_percent'], result['failed_percent'], result['success'], result['failed'], skipped)} "
-        f"{ding_dot(result['color'])} **{label}**"
-    )
+    counts: list[str] = []
+    if result["success"]:
+        counts.append(f"成功 {result['success']}")
+    if result["skipped"]:
+        counts.append(f"跳过 {result['skipped']}")
+    suffix = f"（{'，'.join(counts)}）" if counts else ""
+    header = f"**{icon} {name}** {ding_mark(result['color'])} **{result['label']}**{suffix}"
     items = [f"- ✅ {sanitize_ding_text(item)}" for item in result["items"][:DING_ITEM_LIMIT]]
     items += [f"- ❌ {sanitize_ding_text(item)}" for item in result["failed_items"][:DING_ITEM_LIMIT]]
     return header + ("\n\n" + "\n".join(items) if items else "")
+
+
+def format_ding_task(task: dict[str, Any]) -> str:
+    mark = ding_mark(task.get("color", ""))
+    name = task["name"]
+    label = str(task.get("label") or "")
+    if task.get("skipped") or label == "跳过":
+        return f"- {mark} {name}：跳过"
+    if label == "未执行":
+        return f"- {mark} {name}：未执行"
+    progress = f"{task['done']}/{task['total']}"
+    failed = int(task.get("failed") or 0)
+    if failed:
+        return f"- {mark} {name}：失败 {failed}（完成 {progress}）"
+    if label == "完成":
+        return f"- {mark} {name}：完成（{progress}）"
+    return f"- {mark} {name}：{label}（{progress}）"
 
 
 def build_ding_log_block(lines: list[str], log_url: str) -> str:
@@ -980,23 +1042,8 @@ def build_ding_log_block(lines: list[str], log_url: str) -> str:
     return "\n>\n".join(rows)
 
 
-def build_ding_bar(done_percent: int, failed_percent: int, done: int = 0, failed: int = 0, skipped: int = 0) -> str:
-    """固定 10 格，顺序同 HTML 渐变条：先红（失败的尝试）、再蓝（成功）、末尾灰（未执行）。
-
-    有跳过项时按「已执行 ÷ 总数」压缩彩色段，让灰格体现"有几个游戏本轮根本没做"。
-    """
-    attempted = done + failed
-    if attempted and attempted + skipped:
-        work = min(max(round(attempted / (attempted + skipped) * DING_BAR_CELLS), 1), DING_BAR_CELLS)
-    else:
-        work = DING_BAR_CELLS
-    red = min(round(failed_percent / 100 * work), work)
-    blue = min(round(done_percent / 100 * work), work - red)
-    return "🟥" * red + "🟦" * blue + "⬜" * (DING_BAR_CELLS - red - blue)
-
-
-def ding_dot(color: str) -> str:
-    return DING_DOT_BY_COLOR.get(color, "⚪")
+def ding_mark(color: str) -> str:
+    return DING_MARK_BY_COLOR.get(color, "⚪")
 
 
 def sanitize_ding_line(line: str) -> str:
