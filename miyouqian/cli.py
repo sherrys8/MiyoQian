@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser = subparsers.add_parser("update", help="检查并更新到 GitHub 最新版本")
     update_parser.add_argument("--check", action="store_true", help="仅检查更新，不执行拉取")
     update_parser.add_argument("--force", action="store_true", help="强制拉取更新（即使本地已是最新）")
-    update_parser.add_argument("--mirror", default="", help="临时指定 GitHub 加速前缀，例如 https://gh-proxy.org/")
+    update_parser.add_argument("--mirror", default="", help="临时指定 GitHub 加速前缀，例如 https://gh-proxy.com/")
     update_parser.add_argument("--ghcr-mirror", default="", help="临时指定 GHCR 镜像加速域名，例如 ghcr.nju.edu.cn")
     return parser
 

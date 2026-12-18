@@ -38,8 +38,8 @@ DEFAULT_GHCR_MIRROR = "ghcr.nju.edu.cn"
 
 # 国内访问 GitHub 失败时自动回退的加速前缀
 DEFAULT_GITHUB_MIRRORS: tuple[str, ...] = (
-    "https://gh-proxy.org/",
-    "https://hk.gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
 )
 
 DOCKER_SOCKET_PATH = "/var/run/docker.sock"
@@ -72,7 +72,7 @@ def normalize_github_mirror(value: str) -> str:
         return ""
     parsed = urlparse(text)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("GitHub 加速地址需为合法的 http(s) URL，例如 https://gh-proxy.org/")
+        raise ValueError("GitHub 加速地址需为合法的 http(s) URL，例如 https://gh-proxy.com/")
     if any(ch.isspace() for ch in text):
         raise ValueError("GitHub 加速地址不能包含空白字符")
     return text.rstrip("/") + "/"

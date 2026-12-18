@@ -4233,7 +4233,7 @@ function renderUpdatePanel() {
             id="updateGithubMirror"
             type="text"
             value="${escapeAttr(ghMirror)}"
-            placeholder="留空自动回退内置加速源，如 https://gh-proxy.org/"
+            placeholder="留空自动回退内置加速源，如 https://gh-proxy.com/"
             data-autosave
           />
         </label>
