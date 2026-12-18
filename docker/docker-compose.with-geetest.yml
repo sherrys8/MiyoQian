@@ -15,15 +15,22 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    # 与 GitHub Actions 发布到 GHCR 的镜像同名，本地构建与拉取更新共用同一引用
+    image: ghcr.io/sherrys8/miyouqian:latest
     container_name: miyouqian
     restart: unless-stopped
     init: true
+    # 启动脚本会修正状态卷权限并降权到 myq 运行，仅访问 docker.sock 时需要 root 准备权限
+    user: "0:0"
     ports:
       # 默认只绑服务器回环：公网 VPS 上不要把控制台裸露到互联网。
       # 局域网要直连的话在 .env 里写 MIYOUQIAN_BIND=0.0.0.0，或用宝塔反向代理指到 127.0.0.1:5890。
       - "${MIYOUQIAN_BIND:-127.0.0.1}:5890:5890"
     volumes:
       - miyouqian_state:/app/state
+      # 挂载 docker.sock 以支持在 Web 控制台「版本更新」中一键拉取新镜像并重建容器；
+      # 如不需要容器内自动更新，可注释掉此行（同时可去掉 user 与 cap_add）
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TZ=Asia/Shanghai
     read_only: true
@@ -31,6 +38,12 @@ services:
       - /tmp
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
     depends_on:

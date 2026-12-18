@@ -1,7 +1,7 @@
 name: 构建并发布 Docker 镜像
 
 # 推送到 master 更新 latest；打 v* 标签（如 v0.1.0）额外发布对应版本号的镜像。
-# 镜像发布到 GHCR：ghcr.io/marchen-orz/miyouqian
+# 镜像发布到 GHCR：ghcr.io/sherrys8/miyouqian
 on:
   push:
     branches: [master]
@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   image:
-    # fork 没有 GHCR 写权限，只在官方仓库发布
-    if: github.repository == 'Marchen-orz/MiyoQian'
+    # 只在 sherrys8 仓库发布镜像（上游仓库另发自己的）
+    if: github.repository == 'sherrys8/MiyoQian'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           # 镜像名必须全小写
-          images: ghcr.io/marchen-orz/miyouqian
+          images: ghcr.io/sherrys8/miyouqian
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}

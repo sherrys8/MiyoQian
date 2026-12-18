@@ -291,7 +291,7 @@ A: 绑定该账号的计划会被停用并显示「账号已删除」，其他�
 
 #### 方式一：拉取预构建镜像
 
-镜像由 GitHub Actions 自动构建，发布在 GHCR：`ghcr.io/marchen-orz/miyouqian`，支持 `linux/amd64` 和 `linux/arm64`（普通服务器、NAS、树莓派都可以）。
+镜像由 GitHub Actions 自动构建，发布在 GHCR：`ghcr.io/sherrys8/miyouqian`，支持 `linux/amd64` 和 `linux/arm64`（普通服务器、NAS、树莓派都可以）。
 
 新建一个目录，把仓库里的 [`docker/docker-compose.image.yml`](docker/docker-compose.image.yml) 保存为 `docker-compose.yml`，然后启动：
 
@@ -306,7 +306,7 @@ docker run -d --name miyouqian --restart unless-stopped --init \
   -p 5890:5890 -e TZ=Asia/Shanghai \
   -v miyouqian_state:/app/state \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
-  ghcr.io/marchen-orz/miyouqian:latest
+  ghcr.io/sherrys8/miyouqian:latest
 ```
 
 更新到最新镜像：
@@ -315,7 +315,7 @@ docker run -d --name miyouqian --restart unless-stopped --init \
 docker compose pull && docker compose up -d
 ```
 
-> 国内直连 `ghcr.io` 失败时，可将 `docker-compose.yml` 中的 `image:` 替换为南京大学镜像源 `ghcr.nju.edu.cn/marchen-orz/miyouqian:latest`。
+> 国内直连 `ghcr.io` 失败时，可将 `docker-compose.yml` 中的 `image:` 替换为南京大学镜像源 `ghcr.nju.edu.cn/sherrys8/miyouqian:latest`。
 >
 > `docker-compose.image.yml` 默认挂载了 `/var/run/docker.sock`，可直接在 Web 控制台「版本更新」面板（或命令行 `python main.py update`）检测 GitHub 最新提交并一键拉取新镜像、自动重建容器（拉取失败时会自动回退国内加速源）；如不需要容器内自动更新，注释掉 `/var/run/docker.sock` 挂载行即可。
 
