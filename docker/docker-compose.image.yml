@@ -1,11 +1,11 @@
 # 直接使用预构建镜像，不需要仓库源码：
 #   把本文件保存为 docker-compose.yml，然后 docker compose up -d
-# 国内如果拉取 ghcr.io 失败，可把下面的 image 改成：
-#   ghcr.nju.edu.cn/sherrys8/miyouqian:latest
+# 默认使用南京大学 GHCR 镜像源；如想直连官方源，可把 image 改成：
+#   ghcr.io/sherrys8/miyouqian:latest
 # 手动更新：docker compose pull && docker compose up -d
 services:
   miyouqian:
-    image: ghcr.io/sherrys8/miyouqian:latest
+    image: ${MIYOUQIAN_IMAGE:-ghcr.nju.edu.cn/sherrys8/miyouqian:latest}
     container_name: miyouqian
     restart: unless-stopped
     init: true

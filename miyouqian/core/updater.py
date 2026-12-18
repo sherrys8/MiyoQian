@@ -1197,6 +1197,11 @@ def apply_docker_update(
         default_m_repo, default_m_tag = split_image_ref(mirror_image_ref(current_image_ref, DEFAULT_GHCR_MIRROR))
         if default_m_repo != orig_repo and all(item[1] != default_m_repo for item in pull_candidates):
             pull_candidates.append((f"国内加速源 ({DEFAULT_GHCR_MIRROR})", default_m_repo, default_m_tag))
+    elif orig_repo.startswith(f"{DEFAULT_GHCR_MIRROR}/"):
+        # 当前容器使用国内镜像源时，失败后回退官方 ghcr.io
+        official_repo, official_tag = split_image_ref(mirror_image_ref(current_image_ref, GHCR_REGISTRY))
+        if official_repo != orig_repo and all(item[1] != official_repo for item in pull_candidates):
+            pull_candidates.append((f"官方源 ({GHCR_REGISTRY})", official_repo, official_tag))
 
     pulled_ref = ""
     used_source = ""

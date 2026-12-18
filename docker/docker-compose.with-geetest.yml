@@ -15,8 +15,9 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    # 与 GitHub Actions 发布到 GHCR 的镜像同名，本地构建与拉取更新共用同一引用
-    image: ghcr.io/sherrys8/miyouqian:latest
+    # 与 GitHub Actions 发布到 GHCR 的镜像同名，本地构建与拉取更新共用同一引用。
+    # 默认走南京大学 GHCR 镜像源；若想直连官方源，在 .env 里设 MIYOUQIAN_IMAGE=ghcr.io/sherrys8/miyouqian:latest
+    image: ${MIYOUQIAN_IMAGE:-ghcr.nju.edu.cn/sherrys8/miyouqian:latest}
     container_name: miyouqian
     restart: unless-stopped
     init: true
