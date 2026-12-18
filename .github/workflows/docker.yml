@@ -1,11 +1,9 @@
 name: 构建并发布 Docker 镜像
 
-# 推送到 master 更新 latest；打 v* 标签（如 v0.1.0）额外发布对应版本号的镜像。
+# 仅在手动触发时构建并发布镜像，避免 push 自动构建消耗 GitHub Actions 额度。
+# 日常更新请直接在服务器执行 docker/update.sh 本地构建；额度充足时可在 Actions 页面手动运行本工作流。
 # 镜像发布到 GHCR：ghcr.io/sherrys8/miyouqian
 on:
-  push:
-    branches: [master]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
