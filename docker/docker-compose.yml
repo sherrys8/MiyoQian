@@ -1,8 +1,12 @@
 services:
   miyouqian:
+    image: ${MIYOUQIAN_IMAGE:-miyouqian:local}
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
+        BUILD_DATE: ${BUILD_DATE:-}
     container_name: miyouqian
     restart: unless-stopped
     init: true
