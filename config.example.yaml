@@ -63,6 +63,13 @@ web:
                       # 留空则把日志内联进推送；填了就把每次运行日志存到 logs/runs/ 并在消息末尾给链接
                       # 必须是浏览器能打开的地址（容器内监听 0.0.0.0 时不能写 127.0.0.1）
 
+update:
+  check_on_start: true       # 自动检查更新（启动时、后台定时与打开控制台时自动检查 GitHub 最新提交）
+  check_interval_hours: 6    # 后台定时检查间隔（小时，1-168，默认 6）
+  notify_on_update: true     # 发现新版本时通过已启用的推送通道提醒（同一提交仅提醒一次）
+  github_mirror: ""          # 选填，自定义 GitHub 加速前缀（留空时直连失败自动回退内置加速源）
+  ghcr_mirror: ""            # 选填，自定义 GHCR 镜像加速域名（留空时直连失败自动回退 ghcr.nju.edu.cn）
+
 games:
   enabled:
     - genshin
@@ -79,6 +86,7 @@ cloud_games:
     - zzz
 
 bbs:
+  smart_mode: true  # 按账号任务进度自动选择任务，关闭后使用下方四项手动配置
   forums:
     - 5
     - 2
@@ -99,6 +107,11 @@ push:
       enable: false
       token: ""
       topic: ""
+    # Server酱 Max（max.ft07.com）：支持新版 scx-<uid>-<token>（推荐），并兼容旧版 Server酱³ 的 sctp...
+    - provider: serverchan
+      enable: false
+      sendkey: ""
+      uid: ""             # 可留空，自动从 SendKey 解析
     # QQ 开放平台官方机器人，和 provider: qq（OneBot）无关
     # user_openid / group_openid 可以手填，也可以在 Web 控制台点「绑定」按钮自动获取并保存
     - provider: qqbot
@@ -115,6 +128,10 @@ push:
       server: ""          # 服务器地址，形如 https://gotify.example.com，不含 /message 路径
       token: ""           # App Token
       priority: 5         # 优先级 0-10，默认 5
+    # MeoW（鸿蒙推送 App）
+    - provider: meow
+      enable: false
+      nickname: ""        # MeoW App 里的推送昵称，不能包含 /
 
 shop_exchange:
   enable: true        # 定时兑换总开关，关闭后仍可手动执行

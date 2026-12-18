@@ -56,6 +56,14 @@
         <circle cx="12" cy="8" r="4"></circle>
         <path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"></path>
       </symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 3v12"></path>
+        <path d="m7 10 5 5 5-5"></path>
+        <path d="M5 20h14"></path>
+      </symbol>
+      <symbol id="i-star" viewBox="0 0 24 24">
+        <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9Z"></path>
+      </symbol>
     </svg>
 
     <main class="shell">
@@ -65,15 +73,22 @@
             <img src="/assets/myq_logo_clip.png" alt="米游签" />
           </span>
           <div class="brand-copy">
-            <p class="eyebrow">本地控制台</p>
             <h1>米游签</h1>
+            <a class="repo-link" href="https://github.com/Marchen-orz/MiyoQian" target="_blank" rel="noopener noreferrer" title="在 GitHub 打开米游签项目">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 .297a12 12 0 0 0-3.795 23.388c.6.111.82-.26.82-.577v-2.23c-3.338.726-4.042-1.61-4.042-1.61-.546-1.385-1.332-1.754-1.332-1.754-1.09-.744.084-.729.084-.729 1.205.085 1.839 1.237 1.839 1.237 1.07 1.835 2.809 1.305 3.495.998.108-.776.418-1.305.762-1.605-2.665-.3-5.467-1.332-5.467-5.93 0-1.31.468-2.381 1.235-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.323 3.3 1.23a11.5 11.5 0 0 1 6.008 0c2.29-1.553 3.296-1.23 3.296-1.23.654 1.652.243 2.873.12 3.176.77.84 1.233 1.911 1.233 3.222 0 4.61-2.807 5.625-5.48 5.921.431.372.814 1.103.814 2.222v3.48c0 .32.216.694.825.576A12 12 0 0 0 12 .297Z"/>
+              </svg>
+              <span>github.com/Marchen-orz/MiyoQian</span>
+            </a>
           </div>
         </div>
-        <div class="view-switch" role="tablist" aria-label="界面切换">
+        <div class="view-switch" role="tablist" aria-label="界面切换" data-active-view="dashboard">
           <button
             class="ghost is-active"
             data-view="dashboard"
             type="button"
+            role="tab"
+            aria-selected="true"
             title="签到控制台"
           >
             签到
@@ -82,12 +97,23 @@
             class="ghost"
             data-view="shop"
             type="button"
+            role="tab"
+            aria-selected="false"
             title="店铺商品兑换"
           >
             兑换
           </button>
         </div>
         <div class="actions" data-view-actions="dashboard">
+          <button
+            class="accent update-badge-btn is-hidden"
+            id="updateBadgeBtn"
+            type="button"
+            title="发现新版本，点击查看更新"
+          >
+            <svg><use href="#i-download"></use></svg>
+            <span id="updateBadgeText">有新版本</span>
+          </button>
           <button class="ghost" id="refreshBtn" type="button" title="刷新">
             <svg><use href="#i-refresh"></use></svg>
             <span>刷新</span>
@@ -98,6 +124,27 @@
           </button>
         </div>
       </header>
+
+      <div class="update-banner is-hidden" id="updateBanner" role="status" aria-live="polite">
+        <div class="update-banner-main">
+          <span class="update-banner-icon" aria-hidden="true">
+            <svg><use href="#i-download"></use></svg>
+          </span>
+          <div class="update-banner-copy">
+            <div class="update-banner-title">
+              <strong id="updateBannerTitle">发现新版本</strong>
+              <span class="update-banner-tag is-hidden" id="updateBannerTag">已推送提醒</span>
+            </div>
+            <p class="update-banner-desc" id="updateBannerDesc"></p>
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <button class="primary" type="button" data-update-action="open">查看更新</button>
+          <button class="ghost icon-only" type="button" data-update-action="dismiss-banner" title="本次暂不提醒">
+            <svg><use href="#i-x"></use></svg>
+          </button>
+        </div>
+      </div>
 
       <section class="view-panel" data-view-panel="dashboard">
         <section class="status-grid" aria-label="运行状态">
@@ -225,6 +272,20 @@
                 </label>
               </div>
               <div class="push-channel-list" id="captchaChannels"></div>
+              <div class="captcha-tips">
+                <span>同时启用「自定义接口」和「打码狗」时，优先使用自定义接口；识别失败或校验未通过会自动切换打码狗兜底。</span>
+              </div>
+            </details>
+
+            <details class="panel" data-panel="update">
+              <summary>
+                <span>
+                  <strong>版本更新</strong>
+                  <small id="updateSummaryNote">检测 GitHub 最新提交与一键更新</small>
+                </span>
+                <span class="disclosure" aria-hidden="true"></span>
+              </summary>
+              <div id="updatePanel" class="update-panel"></div>
             </details>
           </div>
 

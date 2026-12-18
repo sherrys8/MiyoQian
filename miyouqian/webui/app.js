@@ -5,6 +5,7 @@ const gameOptions = [
   ["honkai3rd", "崩坏3"],
   ["tears", "未定事件簿"],
   ["honkai2", "崩坏学园2"],
+  ["planet", "星布谷地"],
 ];
 
 const cloudGameOptions = [
@@ -20,7 +21,7 @@ const cloudGameOptions = [
 
 const pushChannelOptions = [
   ["pushplus", "pushplus"],
-  ["serverchan", "Server酱³"],
+  ["serverchan", "Server酱 Max"],
   ["telegram", "Telegram"],
   ["dingrobot", "钉钉机器人"],
   ["feishubot", "飞书机器人"],
@@ -29,6 +30,7 @@ const pushChannelOptions = [
   ["qq", "QQ推送"],
   ["qqbot", "QQ机器人（QQ开放平台）"],
   ["gotify", "Gotify"],
+  ["meow", "MeoW"],
 ];
 
 // 通道图标放在 /assets/push/，文件名和通道 provider 一一对应
@@ -43,6 +45,7 @@ const pushChannelIconFiles = {
   qq: "qq.svg",
   qqbot: "qqbot.svg",
   gotify: "gotify.png",
+  meow: "meow.png",
 };
 
 // 通道字段的默认值：取值等于默认值不算「已配置」。
@@ -82,7 +85,8 @@ const bbsForumOptions = [
   ["1", "崩坏3"],
   ["3", "崩坏学园2"],
   ["4", "未定事件簿"],
-  ["9", "崩坏：因缘精灵"]
+  ["9", "崩坏：因缘精灵"],
+  ["10", "星布谷地"],
 ];
 const defaultBbsForums = ["5", "2"];
 
@@ -117,7 +121,17 @@ let logsPinnedToBottom = true;
 let activeView = "dashboard";
 const ACCOUNTS_VISIBLE = 3;      // 账号栏最多同时露出几个账号，其余在列表里滚动
 const PANEL_STATE_KEY = "miyouqian.panels";
-const LOG_PANEL_GAP = 24;        // 日志栏贴着窗口底部时留的边距
+const GITHUB_REPO_URL = "https://github.com/Marchen-orz/MiyoQian";
+const STAR_PROMPT_KEY = "miyouqian.starPrompt";
+const STAR_FIRST_CHECKIN_DELAY_MS = 1500;           // 首次执行签到完成后延迟 1.5 秒弹出
+const STAR_REVISIT_DELAY_MS = 30 * 1000;            // 后续下次进入管理界面延迟 30 秒弹出
+const STAR_MIN_REVISIT_GAP_MS = 5 * 60 * 1000;      // 防抖：刚关闭后短时间内刷新页面不重复弹
+let starPromptTimer = null;
+let starPromptShownThisVisit = false;
+let starPromptStatusInitialized = false;
+let lastSchedulerRunning = false;
+let lastSchedulerRunAt = "";
+const LOG_PANEL_GAP = 16;        // 日志栏贴着窗口底部时留的边距（与桌面端 .shell 上下边距对齐）
 const LOG_PANEL_TOP = 16;        // 同 CSS 里 .side-column 的 sticky top
 let logFitQueued = false;
 const DEFAULT_AVATAR = "/assets/paimon-avatar-192.webp";
@@ -127,6 +141,14 @@ let deviceInfo = null;           // GET /api/device 的结果，没取到是 nul
 let deviceError = "";            // 读取设备信息失败的原因
 let deviceBusy = "";             // 正在进行的操作（fp / import / reset），空表示空闲
 let deviceImportDraft = "";      // 导入框里还没提交的文字，面板重绘时保留
+let updateState = null;          // GET /api/update/status 的结果
+let updateError = "";            // 读取或检查更新失败的原因
+let updateBusy = "";             // 正在进行的操作（check / auto-check / apply），空表示空闲
+let updatePollTimer = null;
+let updateRestartTimer = null;
+let updatePageChecked = false;
+const UPDATE_BANNER_DISMISS_KEY = "myq_dismissed_update_commit_v1";
+const UPDATE_INTERVAL_OPTIONS = [1, 3, 6, 12, 24];
 
 
 const $ = (id) => document.getElementById(id);
@@ -156,7 +178,7 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove("show"), Math.min(15000, Math.max(2600, String(message).length * 90)));
 }
 
-async function loadConfig() {
+async function loadConfig({ checkUpdate = false } = {}) {
   config = await api("/api/config");
   config.accounts = (config.accounts || []).map((account) => ({
     ...account,
@@ -166,6 +188,12 @@ async function loadConfig() {
   renderConfig();
   loadAllPlanAddresses();
   loadDevice();
+  if (checkUpdate) {
+    updatePageChecked = true;
+    checkForUpdate({ silent: true });
+  } else {
+    loadUpdateStatus({ triggerAutoCheck: true });
+  }
 }
 
 function renderConfig() {
@@ -259,17 +287,26 @@ function updateTaskDependencyState() {
     );
   }
   if (bbsToggle) {
+    const smart = $("bbsSmartMode");
+    smart.disabled = !bbsToggle.checked;
     setTaskGroupDisabled(
-      "bbsTaskGroup",
-      "#bbsCheckin, #bbsRead, #bbsLike, #bbsShare",
-      !bbsToggle.checked,
+      "bbsTaskChoices",
+      "input",
+      !bbsToggle.checked || smart.checked,
     );
+    $("bbsTaskChoices").classList.toggle("is-smart", smart.checked);
+    $("bbsModeNote").textContent = smart.checked
+      ? "按每个国服账号的进度执行未完成的任务，可在上方选择版块。"
+      : "仅对国服账号生效，国际服账号会自动跳过。";
     // 看帖 / 点赞 / 分享也要用版块列表，所以只要米游币任务开着就显示
     $("bbsForumChips")?.classList.toggle("is-hidden", !bbsToggle.checked);
-    setTaskGroupDisabled("bbsTaskGroup", "[data-bbs-forum]", !bbsToggle.checked);
+    setTaskGroupDisabled("bbsForumChips", "[data-bbs-forum]", !bbsToggle.checked);
+    const state = taskModalEl?.querySelector("[data-task-modal-state]");
+    if (state) {
+      const count = $("bbsForumChips").querySelectorAll("input:checked").length;
+      state.textContent = bbsToggle.checked ? bbsStateText(smart.checked, count) : "已关闭";
+    }
   }
-
-  updateAccountCloudGameInputs();
 }
 
 function setTaskGroupDisabled(groupId, selector, disabled) {
@@ -303,7 +340,11 @@ function taskModuleStateText(kind) {
     return `已启用 · ${(config.cloud_games?.enabled || []).length} 个云游戏`;
   }
   const forums = (config.bbs?.forums || defaultBbsForums).length;
-  return `已启用 · ${forums} 个版块`;
+  return bbsStateText(config.bbs?.smart_mode !== false, forums);
+}
+
+function bbsStateText(smart, count) {
+  return `${smart ? "智能模式" : "手动模式"} · ${count} 个版块`;
 }
 
 function renderTaskButtons() {
@@ -323,16 +364,6 @@ function renderTaskButtons() {
     .join("");
   host.querySelectorAll("[data-open-task]").forEach((button) => {
     button.addEventListener("click", () => openTaskModal(button.dataset.openTask));
-  });
-}
-
-function updateAccountCloudGameInputs() {
-  document.querySelectorAll(".account-cloud").forEach((section) => {
-    section.classList.remove("is-disabled");
-  });
-  document.querySelectorAll("[data-account-cloud-token]").forEach((input) => {
-    const isStarrail = input.dataset.accountCloudToken === "starrail";
-    input.disabled = isStarrail;
   });
 }
 
@@ -386,6 +417,9 @@ function renderPushChannels() {
   });
   lockQqBotFieldsWhileBinding();
   loadQqBindState();
+  if (updateState) {
+    renderUpdatePanel();
+  }
 }
 
 // 绑定期间会往配置里回写 OpenID 并重新拉配置，这期间不允许改字段，避免改动被覆盖
@@ -740,18 +774,24 @@ function renderTaskModalBody() {
       <div class="task-group" id="cloudGameTaskGroup">
         <div class="choice-toggles cols-3" id="cloudGameChips"></div>
       </div>
-      <p class="task-note">仅对国服账号生效，国际服账号会自动跳过。</p>
+      <p class="task-note">仅对国服账号生效，国际服账号会自动跳过；在账号卡片的「云游戏凭证」中勾选对应游戏，凭证会通过米游社登录自动获取与刷新。</p>
     `;
     renderCloudGames();
     return;
   }
   body.innerHTML = `
-    <label class="check-row">
-      <input id="bbsTasks" type="checkbox" ${taskModuleEnabled("bbs") ? "checked" : ""} />
-      <span>启用米游币任务</span>
-    </label>
+    <div class="check-row bbs-controls">
+      <label>
+        <input id="bbsTasks" type="checkbox" ${taskModuleEnabled("bbs") ? "checked" : ""} />
+        <span>启用米游币任务</span>
+      </label>
+      <label class="bbs-switch">
+        <span>智能模式</span>
+        <input id="bbsSmartMode" type="checkbox" role="switch" aria-describedby="bbsModeNote" ${config.bbs?.smart_mode !== false ? "checked" : ""} />
+      </label>
+    </div>
     <div class="task-group" id="bbsTaskGroup">
-      <div class="choice-toggles cols-4">
+      <div class="choice-toggles cols-4" id="bbsTaskChoices">
         <label class="choice-toggle">
           <input id="bbsCheckin" type="checkbox" ${config.bbs?.checkin !== false ? "checked" : ""} />
           <span>社区签到</span>
@@ -771,7 +811,7 @@ function renderTaskModalBody() {
       </div>
       <div class="choice-toggles cols-3" id="bbsForumChips"></div>
     </div>
-    <p class="task-note">仅对国服账号生效，国际服账号会自动跳过。</p>
+    <p class="task-note" id="bbsModeNote"></p>
   `;
   renderBbsForums();
 }
@@ -810,6 +850,7 @@ async function saveTaskModal() {
     );
   } else {
     config.features.bbs_tasks = Boolean($("bbsTasks")?.checked);
+    config.bbs.smart_mode = $("bbsSmartMode").checked;
     config.bbs.checkin = Boolean($("bbsCheckin")?.checked);
     config.bbs.read = Boolean($("bbsRead")?.checked);
     config.bbs.like = Boolean($("bbsLike")?.checked);
@@ -866,6 +907,7 @@ function pushChannelFields(provider, channel) {
     server: channel.server || "",
     // 0 是合法的最低优先级，不能用 || 回退到默认值
     priority: String(channel.priority ?? "").trim() || pushChannelDefaults.gotify.priority,
+    nickname: channel.nickname || "",
   };
   const field = (name, label, type = "text", attrs = "") => `
     <label>
@@ -910,7 +952,7 @@ function pushChannelFields(provider, channel) {
       field("topic", "群组编码")
     ],
     serverchan: [
-      field("sendkey", "SendKey", "password"),
+      field("sendkey", "SendKey", "password", 'placeholder="scx-1234-xxxx（兼容旧版 sctp）"'),
       field("uid", "UID（可留空，自动从 SendKey 解析）"),
     ],
     qq: [
@@ -963,6 +1005,9 @@ function pushChannelFields(provider, channel) {
       field("server", "服务器地址"),
       field("token", "App Token", "password"),
       field("priority", "优先级（0-10，默认 5）", "number", 'min="0" max="10" step="1"'),
+    ],
+    meow: [
+      field("nickname", "昵称（MeoW App 里的推送昵称）"),
     ],
   };
 
@@ -1161,6 +1206,7 @@ function pushChannelFieldNames(provider) {
       "smtp_ssl",
     ],
     gotify: ["server", "token", "priority"],
+    meow: ["nickname"],
   };
   return fields[provider] || [];
 }
@@ -1507,6 +1553,29 @@ function revealAccount(index) {
   else if (below > 0) list.scrollTop += below;
 }
 
+const accountBalances = new Map();
+let balanceTasksRunning = false;
+
+function refreshAccountBalances() {
+  accountBalances.clear();
+  loadAccountBalances();
+}
+
+function loadAccountBalances() {
+  document.querySelectorAll("[data-balance-uid]").forEach(async (label) => {
+    const uid = label.dataset.balanceUid;
+    if (!accountBalances.has(uid)) {
+      const request = api(`/api/account/points?uid=${encodeURIComponent(uid)}`)
+        .then(shopBalance)
+        .catch(() => null);
+      accountBalances.set(uid, request);
+    }
+    const request = accountBalances.get(uid);
+    const balance = await request;
+    if (accountBalances.get(uid) === request) label.textContent = `米游币 ${balance ?? "—"}`;
+  });
+}
+
 function renderAccounts() {
   const accounts = config.accounts || [];
   const cards = accounts
@@ -1638,6 +1707,7 @@ function renderAccounts() {
   updateTaskDependencyState();
   document.querySelectorAll(".acc-avatar.is-remote").forEach(bindAvatarFallback);
   loadAccountAvatars();
+  loadAccountBalances();
 }
 
 // 米游社头像加载失败（被拦、链接失效）就退回默认头像，下次重绘也不再用这个地址
@@ -1702,6 +1772,7 @@ function forgetAccountAvatar(account) {
   if (!key) return;
   delete accountAvatars[key];
   avatarRequested.delete(key);
+  accountBalances.delete(key);
 }
 
 // 服务器只能在还没登录时选；登录之后凭证属于哪一边就固定了
@@ -1739,15 +1810,18 @@ function accountCard(account, index) {
        <input data-field="name" type="hidden" value="${escapeAttr(account.name || "")}" />`;
   const cloudChip = overseas
     ? ""
-    : `<span class="acc-chip ${cloudCount ? "on" : ""}">
-         <svg><use href="#i-cloud"></use></svg>${cloudCount ? `云游戏 ${cloudCount}/2` : "云游戏未配置"}
+    : `<span class="acc-chip ${cloudCount ? "on" : ""}" data-cloud-chip="${index}">
+         <svg><use href="#i-cloud"></use></svg>${cloudCount ? `云游戏 ${cloudCount}/2` : "云游戏未勾选"}
        </span>`;
   const loginHint = overseas
     ? "点「粘贴 Cookie」填入 HoYoLAB 的 cookie"
     : "点「登录方式」扫码或验证码登录";
   // 编辑态还没有登录按钮，只留名字长度提示；登录引导等保存后再出现
+  const balanceChip = loggedIn && !overseas
+    ? `<span class="acc-chip" data-balance-uid="${escapeAttr(account.stuid)}">米游币 …</span>`
+    : "";
   const meta = loggedIn
-    ? `<span class="acc-uid">UID ${escapeHtml(account.stuid)}</span>${cloudChip}`
+    ? `<span class="acc-uid">UID ${escapeHtml(account.stuid)}</span>${balanceChip}${cloudChip}`
     : editing
       ? ""
       : `<span>还没有登录，${loginHint}</span>`;
@@ -1756,7 +1830,7 @@ function accountCard(account, index) {
     : loggedIn ? "刷新登录" : "登录方式";
   const cloudButton = overseas
     ? ""
-    : `<button class="ghost ${cloudOpen || cloudCount ? "is-active" : ""}" type="button" data-toggle-cloud="${index}" title="云游戏签到凭证">
+    : `<button class="ghost ${cloudOpen || cloudCount ? "is-active" : ""}" type="button" data-toggle-cloud="${index}" title="云游戏签到">
          <svg><use href="#i-cloud"></use></svg>
          <span>云游戏凭证</span>
        </button>`;
@@ -1805,31 +1879,35 @@ function accountCard(account, index) {
       <input data-field="stoken" type="hidden" value="${escapeAttr(account.stoken || "")}" />
       <input data-field="mid" type="hidden" value="${escapeAttr(account.mid || "")}" />
       <textarea class="hidden-field" data-field="cookie">${escapeHtml(account.cookie || "")}</textarea>
-      ${overseas ? accountCloudGameHiddenFields(account.cloud_games?.tokens || {}) : accountCloudGameFields(account, index)}
+      ${overseas ? "" : accountCloudGameFields(account, index)}
       <div class="account-login-slot" data-login-slot="${index}"></div>
     </article>
   `;
 }
 
+function accountCloudEnabled(account) {
+  const raw = account?.cloud_games?.enabled;
+  if (!Array.isArray(raw)) return [];
+  return ["genshin", "zzz"].filter((key) => raw.includes(key));
+}
+
 function accountCloudCount(account) {
-  const tokens = account.cloud_games?.tokens || {};
-  return ["genshin", "zzz"].filter((key) => String(tokens[key] || "").trim()).length;
+  return accountCloudEnabled(account).length;
 }
 
 function accountCloudGameFields(account, index) {
-  const cloudGames = account.cloud_games || {};
-  const tokens = cloudGames.tokens || {};
+  const enabled = new Set(accountCloudEnabled(account));
   if (!expandedCloudAccounts.has(index)) {
-    return accountCloudGameHiddenFields(tokens);
+    return accountCloudGameHiddenFields(enabled);
   }
-  const rows = cloudGameOptions
+  const toggles = cloudGameOptions
     .map(([key, label, disabled, reason]) => {
       const title = reason ? ` title="${escapeAttr(reason)}"` : "";
-      const placeholder = disabled ? "不可配置" : "x-rpc-combo_token";
+      const checked = !disabled && enabled.has(key);
       return `
-        <label class="cloud-token-row ${disabled ? "disabled" : ""}"${title}>
+        <label class="choice-toggle ${disabled ? "is-disabled" : ""}"${title}>
+          <input type="checkbox" data-account-cloud-game="${key}" ${checked ? "checked" : ""} ${disabled ? 'data-cloud-game-disabled="1" disabled' : "data-autosave"} />
           <span>${label}</span>
-          <input data-account-cloud-token="${key}" type="password" value="${escapeAttr(tokens[key] || "")}" placeholder="${placeholder}" autocomplete="off" data-autosave ${disabled ? "disabled" : ""} />
         </label>
       `;
     })
@@ -1838,18 +1916,33 @@ function accountCloudGameFields(account, index) {
     <div class="account-cloud">
       <div class="account-subhead">
         <strong>云游戏签到</strong>
-        <small>从云游戏网页请求头复制 X-Rpc-Combo_token</small>
+        <small>使用米游社登录自动获取并刷新凭证</small>
       </div>
-      <div class="cloud-token-list">${rows}</div>
+      <div class="choice-toggles cols-3">${toggles}</div>
     </div>
   `;
 }
 
-function accountCloudGameHiddenFields(tokens) {
+function accountCloudGameHiddenFields(enabled) {
   return `
-    <input data-account-cloud-token="genshin" type="hidden" value="${escapeAttr(tokens.genshin || "")}" />
-    <input data-account-cloud-token="zzz" type="hidden" value="${escapeAttr(tokens.zzz || "")}" />
+    <input data-account-cloud-enabled="genshin" type="hidden" value="${enabled.has("genshin") ? "1" : "0"}" />
+    <input data-account-cloud-enabled="zzz" type="hidden" value="${enabled.has("zzz") ? "1" : "0"}" />
   `;
+}
+
+function syncAccountCloudBadge(row) {
+  if (!row) return;
+  const index = Number(row.dataset.index);
+  const count = collectAccountCloudGames(row).enabled.length;
+  const chip = row.querySelector(`[data-cloud-chip="${index}"]`);
+  if (chip) {
+    chip.classList.toggle("on", count > 0);
+    chip.innerHTML = `<svg><use href="#i-cloud"></use></svg>${count ? `云游戏 ${count}/2` : "云游戏未勾选"}`;
+  }
+  const button = row.querySelector(`[data-toggle-cloud="${index}"]`);
+  if (button) {
+    button.classList.toggle("is-active", expandedCloudAccounts.has(index) || count > 0);
+  }
 }
 
 function shiftExpandedCloudAccounts(removedIndex) {
@@ -1885,6 +1978,23 @@ function collectConfig() {
     ...(config.captcha || {}),
     max_retries: Number($("captchaMaxRetries").value || 3),
   };
+  const updateCheckEl = $("updateCheckOnStart");
+  const updateIntervalEl = $("updateCheckInterval");
+  const updateNotifyEl = $("updateNotifyOnUpdate");
+  const updateGhEl = $("updateGithubMirror");
+  const updateGhcrEl = $("updateGhcrMirror");
+  if (updateCheckEl || updateIntervalEl || updateNotifyEl || updateGhEl || updateGhcrEl) {
+    const rawInterval = updateIntervalEl ? Number(updateIntervalEl.value) : Number(config.update?.check_interval_hours ?? 6);
+    const intervalHours = Number.isFinite(rawInterval) && rawInterval >= 1 ? Math.min(168, Math.round(rawInterval)) : 6;
+    config.update = {
+      ...(config.update || {}),
+      check_on_start: updateCheckEl ? Boolean(updateCheckEl.checked) : Boolean(config.update?.check_on_start ?? true),
+      check_interval_hours: intervalHours,
+      notify_on_update: updateNotifyEl ? Boolean(updateNotifyEl.checked) : Boolean(config.update?.notify_on_update ?? true),
+      github_mirror: updateGhEl ? String(updateGhEl.value || "").trim() : String(config.update?.github_mirror || "").trim(),
+      ghcr_mirror: updateGhcrEl ? String(updateGhcrEl.value || "").trim() : String(config.update?.ghcr_mirror || "").trim(),
+    };
+  }
   config.captcha.channels = Array.from(
     document.querySelectorAll("[data-captcha-provider]"),
   )
@@ -1946,16 +2056,23 @@ function collectCaptchaChannel(row) {
 }
 
 function collectAccountCloudGames(row) {
-  const tokens = {};
-  row.querySelectorAll("[data-account-cloud-token]").forEach((field) => {
-    tokens[field.dataset.accountCloudToken] = field.value.trim();
+  const checkboxes = Array.from(
+    row.querySelectorAll("[data-account-cloud-game]:not([data-cloud-game-disabled])"),
+  );
+  if (checkboxes.length > 0) {
+    return {
+      enabled: checkboxes
+        .filter((field) => field.checked)
+        .map((field) => field.dataset.accountCloudGame),
+    };
+  }
+  const enabled = [];
+  row.querySelectorAll("[data-account-cloud-enabled]").forEach((field) => {
+    if (field.value === "1") {
+      enabled.push(field.dataset.accountCloudEnabled);
+    }
   });
-  return {
-    tokens: {
-      genshin: tokens.genshin || "",
-      zzz: tokens.zzz || "",
-    },
-  };
+  return { enabled };
 }
 
 function timestampToLocalInput(value) {
@@ -2009,8 +2126,8 @@ function serverConfig({ includeDrafts = true } = {}) {
   for (const channel of pushChannels) {
     if (channel.provider === 'qq' && channel.push_url && typeof channel.push_url === 'string') {
       const url = channel.push_url.trim();
-      if (url && !url.includes('http://')) {
-        throw new Error('QQ 推送的 HTTP API 地址必须包含 "http://"');
+      if (url && !/^https?:\/\//i.test(url)) {
+        throw new Error('QQ 推送的 HTTP API 地址必须以 "http://" 或 "https://" 开头');
       }
     }
   }
@@ -2086,6 +2203,11 @@ async function refreshStatus() {
   const scheduler = status.scheduler || {};
   const exchangeScheduler = status.exchange_scheduler || {};
   const shopExchange = status.shop_exchange || null;
+  const tasksRunning = Boolean(scheduler.running || exchangeScheduler.running_count);
+  if (balanceTasksRunning && !tasksRunning) {
+    refreshAccountBalances();
+  }
+  balanceTasksRunning = tasksRunning;
   const login = status.login || {};
   const logs = status.logs || [];
   const accounts = config?.accounts || [];
@@ -2101,6 +2223,9 @@ async function refreshStatus() {
 
   receiveShopStatus(exchangeScheduler, shopExchange);
   updateLogs(logs);
+  if (status.update) {
+    syncUpdateFromStatus(status.update);
+  }
 
   if (login.running) {
     clearLoginCountdown();
@@ -2131,6 +2256,7 @@ async function refreshStatus() {
     }
   }
   lastLoginStatus = login.status || "";
+  observeCheckinForStarPrompt(scheduler);
 }
 
 function isEditingShopConfig() {
@@ -3010,7 +3136,7 @@ function emptyAccount(name) {
 }
 
 function emptyAccountCloudGames() {
-  return { tokens: { genshin: "", zzz: "" } };
+  return { enabled: [] };
 }
 
 function nextAccountName() {
@@ -3129,25 +3255,172 @@ function escapeAttr(value) {
   return escapeHtml(value);
 }
 
-function switchView(view) {
-  activeView = view || "dashboard";
+const VIEW_ORDER = ["dashboard", "shop"];
+const VIEW_LEAVE_MS = 130;
+const VIEW_ENTER_MS = 320;
+const VIEW_ANIM_CLASSES = [
+  "is-leaving-forward",
+  "is-leaving-backward",
+  "is-entering-forward",
+  "is-entering-backward",
+];
+let viewSwitchSeq = 0;
+let viewLeaveTimer = 0;
+let viewEnterTimer = 0;
+
+function prefersReducedMotion() {
+  return Boolean(
+    typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+  );
+}
+
+function clearViewAnimClasses(panel) {
+  panel?.classList?.remove?.(...VIEW_ANIM_CLASSES);
+}
+
+function updateViewSwitchControls(targetView) {
+  document.querySelectorAll(".view-switch").forEach((switcher) => {
+    if (switcher.dataset) switcher.dataset.activeView = targetView;
+  });
   document.querySelectorAll("[data-view]").forEach((button) => {
-    button.classList.toggle("is-active", button.dataset.view === activeView);
+    const active = button.dataset.view === targetView;
+    button.classList.toggle("is-active", active);
+    button.setAttribute?.("aria-selected", active ? "true" : "false");
   });
-  document.querySelectorAll("[data-view-panel]").forEach((panel) => {
-    panel.classList.toggle("is-hidden", panel.dataset.viewPanel !== activeView);
+}
+
+function applyViewState(targetView, { direction = "", animateEnter = false } = {}) {
+  const panels = Array.from(document.querySelectorAll("[data-view-panel]"));
+  let enteredPanel = null;
+  panels.forEach((panel) => {
+    clearViewAnimClasses(panel);
+    const isTarget = panel.dataset.viewPanel === targetView;
+    panel.classList.toggle("is-hidden", !isTarget);
+    if (isTarget) enteredPanel = panel;
   });
+
   document.querySelectorAll("[data-view-actions]").forEach((actions) => {
-    actions.classList.toggle(
-      "is-hidden",
-      actions.dataset.viewActions !== activeView,
-    );
+    actions.classList.remove("is-view-actions-leave", "is-view-actions-enter");
+    const isTarget = actions.dataset.viewActions === targetView;
+    actions.classList.toggle("is-hidden", !isTarget);
+    if (isTarget && animateEnter) {
+      void actions.offsetWidth;
+      actions.classList.add("is-view-actions-enter");
+    }
   });
-  if (activeView === "shop") renderShopPlans(false);
-  if (activeView === "shop" && !shopGoods.length && !shopGoodsLoading) {
+
+  if (animateEnter && enteredPanel && direction) {
+    // 强制重排，保证快速连续切换后重新触发进场曲线动画
+    void enteredPanel.offsetWidth;
+    enteredPanel.classList.add(`is-entering-${direction}`);
+    const seq = viewSwitchSeq;
+    const finishEnter = () => {
+      if (seq !== viewSwitchSeq) return;
+      viewEnterTimer = 0;
+      clearViewAnimClasses(enteredPanel);
+      document.querySelectorAll("[data-view-actions]").forEach((actions) => {
+        actions.classList.remove("is-view-actions-enter");
+      });
+      scheduleLogFit();
+    };
+    const onAnimEnd = (event) => {
+      if (event?.target && event.target !== enteredPanel) return;
+      enteredPanel.removeEventListener?.("animationend", onAnimEnd);
+      if (viewEnterTimer) {
+        clearTimeout(viewEnterTimer);
+        viewEnterTimer = 0;
+      }
+      finishEnter();
+    };
+    enteredPanel.addEventListener?.("animationend", onAnimEnd);
+    viewEnterTimer = setTimeout(() => {
+      enteredPanel.removeEventListener?.("animationend", onAnimEnd);
+      finishEnter();
+    }, VIEW_ENTER_MS + 60);
+  }
+
+  if (targetView === "shop") renderShopPlans(false);
+  if (targetView === "shop" && !shopGoods.length && !shopGoodsLoading) {
     loadShopGoods().catch((error) => showToast(error.message));
   }
   scheduleLogFit();
+}
+
+function switchView(view, { animate = true } = {}) {
+  const targetView = view || "dashboard";
+  const prevView = activeView;
+  const panels = Array.from(document.querySelectorAll("[data-view-panel]"));
+  const currentPanel = panels.find(
+    (panel) => !panel.classList?.contains?.("is-hidden"),
+  );
+  const targetPanel = panels.find(
+    (panel) => panel.dataset.viewPanel === targetView,
+  );
+  const isSameVisible =
+    prevView === targetView &&
+    currentPanel === targetPanel &&
+    !viewLeaveTimer;
+
+  activeView = targetView;
+  updateViewSwitchControls(targetView);
+
+  if (isSameVisible && currentPanel) {
+    return;
+  }
+
+  viewSwitchSeq += 1;
+  const seq = viewSwitchSeq;
+  if (viewLeaveTimer) {
+    clearTimeout(viewLeaveTimer);
+    viewLeaveTimer = 0;
+  }
+  if (viewEnterTimer) {
+    clearTimeout(viewEnterTimer);
+    viewEnterTimer = 0;
+  }
+
+  const canAnimate =
+    animate &&
+    !prefersReducedMotion() &&
+    typeof window !== "undefined" &&
+    currentPanel &&
+    targetPanel &&
+    currentPanel !== targetPanel;
+
+  if (!canAnimate) {
+    applyViewState(targetView, { animateEnter: false });
+    return;
+  }
+
+  const fromIdx = VIEW_ORDER.indexOf(currentPanel.dataset.viewPanel);
+  const toIdx = VIEW_ORDER.indexOf(targetView);
+  const direction = toIdx >= fromIdx ? "forward" : "backward";
+
+  panels.forEach(clearViewAnimClasses);
+  void currentPanel.offsetWidth;
+  currentPanel.classList.add(`is-leaving-${direction}`);
+
+  document.querySelectorAll("[data-view-actions]").forEach((actions) => {
+    actions.classList.remove("is-view-actions-enter", "is-view-actions-leave");
+    if (
+      !actions.classList?.contains?.("is-hidden") &&
+      actions.dataset.viewActions !== targetView
+    ) {
+      actions.classList.add("is-view-actions-leave");
+    }
+  });
+
+  const completeLeave = () => {
+    if (seq !== viewSwitchSeq) return;
+    viewLeaveTimer = 0;
+    if (typeof window !== "undefined" && window.scrollY > 0) {
+      window.scrollTo?.(0, 0);
+    }
+    applyViewState(targetView, { direction, animateEnter: true });
+  };
+
+  viewLeaveTimer = setTimeout(completeLeave, VIEW_LEAVE_MS);
 }
 
 // 左侧各栏的展开状态记在浏览器里；从没记过就保持 HTML 里默认展开的前两栏
@@ -3183,7 +3456,7 @@ function initPanelState() {
   });
 }
 
-// 日志栏：页面滚动时贴在可视区右侧，高度补满到窗口底部（窄屏不处理）
+// 日志栏：页面滚动时贴在可视区右侧，高度实时补满到窗口底部（窄屏不处理）
 function fitLogPanel() {
   const side = document.querySelector(".side-column");
   if (!side) return;
@@ -3518,14 +3791,922 @@ function bindDeviceEvents() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 版本检查与自动更新
+// ---------------------------------------------------------------------------
+const UPDATE_MODE_LABELS = {
+  docker: "Docker 容器",
+  git: "Git 源码部署",
+  source: "源码包部署",
+};
+
+function formatIsoTime(isoText) {
+  const text = String(isoText || "").trim();
+  if (!text) return "";
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) return text;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function readDismissedUpdateCommit() {
+  try {
+    return typeof localStorage !== "undefined" ? String(localStorage.getItem(UPDATE_BANNER_DISMISS_KEY) || "").trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function writeDismissedUpdateCommit(commit) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (commit) localStorage.setItem(UPDATE_BANNER_DISMISS_KEY, String(commit));
+      else localStorage.removeItem(UPDATE_BANNER_DISMISS_KEY);
+    }
+  } catch {
+    // 忽略无痕模式或存储受限
+  }
+}
+
+function isPushEnabledInConfig() {
+  const channels = config?.push?.channels;
+  if (Array.isArray(channels)) {
+    return channels.some((ch) => Boolean(ch?.enable));
+  }
+  if (typeof config?.push?.enable === "boolean") {
+    return config.push.enable;
+  }
+  return Boolean(updateState?.push_ready);
+}
+
+function updateReminderBanner() {
+  const banner = $("updateBanner");
+  if (!banner) return;
+  const check = updateState?.check;
+  const remote = check?.remote;
+  const hasUpdate = Boolean(check?.has_update && remote);
+  const remoteCommit = String(remote?.commit || "").trim();
+  const dismissedCommit = readDismissedUpdateCommit();
+  const shouldShow = hasUpdate && (!remoteCommit || dismissedCommit !== remoteCommit);
+  banner.classList.toggle("is-hidden", !shouldShow);
+  scheduleLogFit();
+  if (!shouldShow) return;
+
+  const titleEl = $("updateBannerTitle");
+  const tagEl = $("updateBannerTag");
+  const descEl = $("updateBannerDesc");
+  const shortSha = remote.short_commit || "";
+  if (titleEl) {
+    titleEl.textContent = shortSha ? `发现新版本 ${shortSha}` : "发现新版本";
+  }
+  if (tagEl) {
+    const notified = Boolean(remoteCommit && updateState?.notified_commit === remoteCommit);
+    tagEl.classList.toggle("is-hidden", !notified);
+  }
+  if (descEl) {
+    const count = Array.isArray(check.new_commits) ? check.new_commits.length : 0;
+    const parts = [
+      remote.commit_message || "仓库已有新的提交更新",
+      count > 1 ? `共 ${count} 条新提交` : "",
+      remote.source ? `来源：${remote.source}` : "",
+    ].filter(Boolean);
+    descEl.textContent = parts.join(" · ");
+  }
+}
+
+function updateTopbarBadge() {
+  const badgeBtn = $("updateBadgeBtn");
+  const badgeText = $("updateBadgeText");
+  const summaryNote = $("updateSummaryNote");
+  const check = updateState?.check;
+  const hasUpdate = Boolean(check?.has_update);
+  const cfgUpdate = config?.update || updateState?.config || {};
+  const checkOnStart = Boolean(cfgUpdate.check_on_start ?? true);
+  const intervalHours = Number(cfgUpdate.check_interval_hours ?? 6) || 6;
+  if (badgeBtn) {
+    badgeBtn.classList.toggle("is-hidden", !hasUpdate);
+  }
+  if (badgeText && hasUpdate) {
+    const shortSha = check?.remote?.short_commit || "";
+    badgeText.textContent = shortSha ? `新版本 ${shortSha}` : "有新版本";
+  }
+  if (summaryNote) {
+    if (updateState?.status === "restarting") {
+      summaryNote.textContent = "正在重启服务以应用新版本…";
+    } else if (updateState?.running) {
+      summaryNote.textContent = updateState.message || "正在更新…";
+    } else if (updateBusy === "check" || updateBusy === "auto-check" || updateState?.checking) {
+      summaryNote.textContent = "正在检查 GitHub 最新提交…";
+    } else if (hasUpdate && check?.remote?.short_commit) {
+      summaryNote.textContent = `发现新提交 ${check.remote.short_commit} · 点击查看并更新`;
+    } else if (check?.remote?.short_commit) {
+      summaryNote.textContent = checkOnStart
+        ? `已是最新 (${check.remote.short_commit}) · 每 ${intervalHours} 小时自动检测`
+        : `已是最新 (${check.remote.short_commit})`;
+    } else {
+      summaryNote.textContent = checkOnStart
+        ? `每 ${intervalHours} 小时后台自动检测更新`
+        : "检测 GitHub 最新提交与一键更新";
+    }
+  }
+  updateReminderBanner();
+}
+
+function syncUpdateFromStatus(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  if (!updateState) return;
+  const prevCheck = updateState.check;
+  const nextCheck = snapshot.check;
+  const changed =
+    Boolean(updateState.running) !== Boolean(snapshot.running) ||
+    Boolean(updateState.checking) !== Boolean(snapshot.checking) ||
+    String(updateState.status || "") !== String(snapshot.status || "") ||
+    String(updateState.next_check_at || "") !== String(snapshot.next_check_at || "") ||
+    String(updateState.notified_commit || "") !== String(snapshot.notified_commit || "") ||
+    String(prevCheck?.checked_at || "") !== String(nextCheck?.checked_at || "") ||
+    String(prevCheck?.remote?.commit || "") !== String(nextCheck?.remote?.commit || "") ||
+    Boolean(prevCheck?.has_update) !== Boolean(nextCheck?.has_update);
+  if (!changed) return;
+  updateState = {
+    ...updateState,
+    running: Boolean(snapshot.running),
+    checking: Boolean(snapshot.checking),
+    status: snapshot.status ?? updateState.status,
+    message: snapshot.message ?? updateState.message,
+    check: snapshot.check ?? updateState.check,
+    result: snapshot.result ?? updateState.result,
+    last_error: snapshot.last_error ?? "",
+    next_check_at: snapshot.next_check_at ?? "",
+    notified_commit: snapshot.notified_commit ?? updateState.notified_commit ?? "",
+  };
+  renderUpdatePanel();
+  updateTopbarBadge();
+  if (updateState.running) {
+    startUpdatePolling();
+  } else if (updateState.status === "restarting") {
+    waitForServerRestart();
+  }
+}
+
+async function triggerAutoUpdateCheck() {
+  if (updateBusy || updateState?.running || updateState?.status === "restarting") return;
+  updateBusy = "auto-check";
+  renderUpdatePanel();
+  updateTopbarBadge();
+  try {
+    const mirrors = currentUpdateMirrorDraft();
+    const data = await api("/api/update/check", {
+      method: "POST",
+      body: JSON.stringify({ ...mirrors, auto: true }),
+    });
+    updateState = data;
+    updateError = "";
+  } catch (error) {
+    // 页面进入时的静默自动检查失败不弹 toast 打扰用户，仅在面板中保留提示
+    if (!updateState?.check) {
+      updateError = `自动检查更新失败：${error.message}`;
+    }
+  } finally {
+    if (updateBusy === "auto-check") {
+      updateBusy = "";
+    }
+    renderUpdatePanel();
+    updateTopbarBadge();
+  }
+}
+
+async function loadUpdateStatus({ triggerAutoCheck = false } = {}) {
+  try {
+    updateState = await api("/api/update/status");
+    updateError = "";
+  } catch (error) {
+    updateError = `更新状态读取失败：${error.message}`;
+  }
+  renderUpdatePanel();
+  updateTopbarBadge();
+  if (updateState?.running) {
+    startUpdatePolling();
+  } else if (updateState?.status === "restarting") {
+    waitForServerRestart();
+  } else if (
+    triggerAutoCheck &&
+    !updatePageChecked &&
+    updateState &&
+    (config?.update?.check_on_start ?? updateState?.config?.check_on_start ?? true)
+  ) {
+    updatePageChecked = true;
+    triggerAutoUpdateCheck();
+  }
+}
+
+function currentUpdateMirrorDraft() {
+  const ghInput = $("updateGithubMirror");
+  const ghcrInput = $("updateGhcrMirror");
+  return {
+    github_mirror: ghInput ? String(ghInput.value || "").trim() : String(config?.update?.github_mirror || updateState?.config?.github_mirror || "").trim(),
+    ghcr_mirror: ghcrInput ? String(ghcrInput.value || "").trim() : String(config?.update?.ghcr_mirror || updateState?.config?.ghcr_mirror || "").trim(),
+  };
+}
+
+function renderUpdatePanel() {
+  const host = $("updatePanel");
+  if (!host) return;
+  const state = updateState;
+  if (!state) {
+    host.innerHTML = `<p class="task-note">${escapeHtml(updateError || "正在读取版本信息…")}</p>`;
+    return;
+  }
+  const local = state.local || {};
+  const check = state.check || null;
+  const remote = check?.remote || null;
+  const mode = local.mode || "source";
+  const modeLabel = UPDATE_MODE_LABELS[mode] || mode;
+  const isChecking = Boolean(updateBusy === "check" || updateBusy === "auto-check" || state.checking);
+  const isBusy = Boolean(updateBusy || state.running || state.checking || state.status === "restarting");
+  const disabled = isBusy ? "disabled" : "";
+  const canApply = Boolean(local.can_auto_update) && !local.dirty;
+
+  let modeTag = '<em class="device-tag ok">支持一键更新</em>';
+  if (mode === "docker" && !local.docker_socket_available) {
+    modeTag = '<em class="device-tag warn">未挂载 docker.sock</em>';
+  } else if (local.dirty) {
+    modeTag = '<em class="device-tag warn">存在未提交修改</em>';
+  }
+
+  const localCommit = local.short_commit || "未知";
+  const localTime = formatIsoTime(local.commit_time);
+  const localMeta = [
+    local.branch && mode === "git" ? `分支 ${local.branch}` : "",
+    localTime ? localTime : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  let remoteHtml = isChecking
+    ? '<span class="update-muted">正在自动检查 GitHub 最新提交…</span>'
+    : '<span class="update-muted">尚未检查，点击下方「检查更新」获取最新提交</span>';
+  if (remote) {
+    const statusTag = check.has_update
+      ? '<em class="device-tag warn">有新版本</em>'
+      : '<em class="device-tag ok">已是最新</em>';
+    const sourceTag = remote.source ? `<em class="device-tag">${escapeHtml(remote.source)}</em>` : "";
+    const notifiedTag =
+      check.has_update && remote.commit && state.notified_commit === remote.commit
+        ? '<em class="device-tag ok">已推送提醒</em>'
+        : "";
+    const remoteTime = formatIsoTime(remote.commit_time);
+    const metaParts = [
+      remoteTime,
+      check.checked_at ? `检测于 ${check.checked_at}` : "",
+      state.next_check_at ? `下次后台检测 ${state.next_check_at}` : "",
+    ].filter(Boolean);
+    remoteHtml = `
+      <div>
+        <a class="update-link" href="${escapeAttr(remote.url || "#")}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(remote.short_commit || "-")}</code></a>
+        ${statusTag}
+        ${sourceTag}
+        ${notifiedTag}
+      </div>
+      ${remote.commit_message ? `<div class="update-commit-msg">${escapeHtml(remote.commit_message)}</div>` : ""}
+      ${metaParts.length ? `<div class="update-muted">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
+    `;
+  }
+
+  const newCommits = check?.has_update && Array.isArray(check.new_commits) ? check.new_commits : [];
+  const commitsHtml = newCommits.length
+    ? `
+      <div class="update-commits">
+        <strong>待更新提交（最近 ${newCommits.length} 条）</strong>
+        <ul>
+          ${newCommits
+            .map(
+              (item) => `
+                <li>
+                  <a class="update-link" href="${escapeAttr(item.url || "#")}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(item.short_sha || "")}</code></a>
+                  <span>${escapeHtml(item.message || "")}</span>
+                </li>
+              `,
+            )
+            .join("")}
+        </ul>
+      </div>
+    `
+    : "";
+
+  let statusHtml = "";
+  const statusMsg = updateError || (state.status && state.status !== "idle" && state.status !== "checked" ? state.message : "");
+  if (statusMsg) {
+    const tone = updateError || state.status === "error"
+      ? "error"
+      : state.status === "restarting" || state.running
+        ? "info"
+        : "ok";
+    statusHtml = `<p class="update-status ${tone}">${escapeHtml(statusMsg)}</p>`;
+  }
+
+  let warningHtml = "";
+  if (mode === "docker" && !local.docker_socket_available) {
+    const cmd = state.manual_command || check?.manual_command || "docker compose pull && docker compose up -d";
+    warningHtml = `
+      <div class="update-command-box">
+        <div class="update-command-head">
+          <span>当前容器无法访问 /var/run/docker.sock（${escapeHtml(local.docker_socket_error || "未挂载或无权限")}），请在宿主机执行：</span>
+          <button class="ghost" type="button" data-update-action="copy-cmd">复制命令</button>
+        </div>
+        <pre id="updateManualCmd">${escapeHtml(cmd)}</pre>
+      </div>
+    `;
+  } else if (local.dirty) {
+    warningHtml = `<p class="task-note">检测到未提交的本地代码修改（${escapeHtml((local.dirty_files || []).slice(0, 4).join("、"))}），自动更新已锁定以防覆盖。</p>`;
+  }
+
+  const cfgUpdate = config?.update || state.config || {};
+  const checkOnStart = Boolean(cfgUpdate.check_on_start ?? true);
+  const checkIntervalHours = Number(cfgUpdate.check_interval_hours ?? 6) || 6;
+  const notifyOnUpdate = Boolean(cfgUpdate.notify_on_update ?? true);
+  const pushReady = isPushEnabledInConfig();
+  const ghMirror = String(cfgUpdate.github_mirror || "");
+  const ghcrMirror = String(cfgUpdate.ghcr_mirror || "");
+  const intervalChoices = UPDATE_INTERVAL_OPTIONS.includes(checkIntervalHours)
+    ? UPDATE_INTERVAL_OPTIONS
+    : [...UPDATE_INTERVAL_OPTIONS, checkIntervalHours].sort((a, b) => a - b);
+
+  const applyIdleText =
+    mode === "docker"
+      ? check?.has_update
+        ? "拉取新镜像并重建"
+        : "重新拉取镜像"
+      : check?.has_update
+        ? "拉取新版本并重启"
+        : "重新拉取更新";
+  const applyBtnClass = check?.has_update ? "primary" : "ghost";
+  const applyLabel =
+    state.status === "restarting"
+      ? "重启中…"
+      : updateBusy === "apply" || state.running
+        ? "更新中…"
+        : applyIdleText;
+  const checkLabel = isChecking ? "检查中…" : "检查更新";
+
+  const notifyHint = !notifyOnUpdate
+    ? "已关闭，发现新版本时仅在 Web 控制台显示提醒，不发送推送"
+    : pushReady
+      ? "将通过已启用的推送通道发送新版本通知，同一提交仅提醒一次"
+      : "当前未启用推送通道，前往上方「消息推送」开启后自动生效";
+
+  host.innerHTML = `
+    <div class="device-facts">
+      <div class="device-fact">
+        <span>部署方式</span>
+        <div>
+          <strong>${escapeHtml(modeLabel)}</strong>
+          ${modeTag}
+        </div>
+      </div>
+      ${
+        mode === "docker" && local.image
+          ? `<div class="device-fact"><span>当前镜像</span><code>${escapeHtml(local.image)}</code></div>`
+          : ""
+      }
+      <div class="device-fact">
+        <span>当前版本</span>
+        <div>
+          <code>${escapeHtml(localCommit)}</code>
+          ${localMeta ? `<span class="update-muted"> · ${escapeHtml(localMeta)}</span>` : ""}
+        </div>
+      </div>
+      <div class="device-fact">
+        <span>最新版本</span>
+        <div>${remoteHtml}</div>
+      </div>
+    </div>
+    ${commitsHtml}
+    ${statusHtml}
+    ${warningHtml}
+    <div class="device-actions">
+      <button class="ghost" type="button" data-update-action="check" ${disabled}>
+        <svg><use href="#i-refresh"></use></svg>
+        <span>${checkLabel}</span>
+      </button>
+      <button
+        class="${applyBtnClass}"
+        type="button"
+        data-update-action="apply"
+        ${disabled || !canApply ? "disabled" : ""}
+      >
+        <svg><use href="#i-download"></use></svg>
+        <span>${applyLabel}</span>
+      </button>
+    </div>
+    <div class="update-settings">
+      <div class="update-settings-group">
+        <label class="check-row update-check-row">
+          <input id="updateCheckOnStart" type="checkbox" ${checkOnStart ? "checked" : ""} data-autosave />
+          <span class="update-check-copy">
+            <strong>自动检查更新</strong>
+            <small>服务启动、后台定时以及打开控制台页面时自动检测新版本</small>
+          </span>
+        </label>
+        <div class="update-interval-row">
+          <span>后台定时检查间隔</span>
+          <select id="updateCheckInterval" data-autosave ${checkOnStart ? "" : "disabled"}>
+            ${intervalChoices
+              .map(
+                (hours) =>
+                  `<option value="${hours}" ${hours === checkIntervalHours ? "selected" : ""}>每 ${hours} 小时${hours === 6 ? "（推荐）" : ""}</option>`,
+              )
+              .join("")}
+          </select>
+        </div>
+        <label class="check-row update-check-row">
+          <input id="updateNotifyOnUpdate" type="checkbox" ${notifyOnUpdate ? "checked" : ""} data-autosave />
+          <span class="update-check-copy">
+            <strong>新版本推送提醒</strong>
+            <small class="${notifyOnUpdate && !pushReady ? "is-warn" : ""}">${escapeHtml(notifyHint)}</small>
+          </span>
+        </label>
+      </div>
+      <div class="form-grid ${mode === "docker" ? "two" : ""} compact">
+        <label>
+          <span>GitHub 加速前缀（选填）</span>
+          <input
+            id="updateGithubMirror"
+            type="text"
+            value="${escapeAttr(ghMirror)}"
+            placeholder="留空自动回退内置加速源，如 https://gh-proxy.org/"
+            data-autosave
+          />
+        </label>
+        ${
+          mode === "docker"
+            ? `
+          <label>
+            <span>GHCR 镜像加速域名（选填）</span>
+            <input
+              id="updateGhcrMirror"
+              type="text"
+              value="${escapeAttr(ghcrMirror)}"
+              placeholder="留空自动回退 ghcr.nju.edu.cn"
+              data-autosave
+            />
+          </label>
+        `
+            : ""
+        }
+      </div>
+      <p class="task-note">直连 GitHub 或 ghcr.io 失败时会自动尝试国内加速镜像，通常保持留空即可。</p>
+    </div>
+  `;
+}
+
+async function checkForUpdate({ silent = false } = {}) {
+  if (updateBusy || updateState?.running || updateState?.status === "restarting") return;
+  updateBusy = "check";
+  updateError = "";
+  renderUpdatePanel();
+  try {
+    const mirrors = currentUpdateMirrorDraft();
+    const data = await api("/api/update/check", {
+      method: "POST",
+      body: JSON.stringify(mirrors),
+    });
+    updateState = data;
+    const remote = data.check?.remote;
+    if (data.check?.has_update) {
+      showToast(`发现新版本 ${remote?.short_commit || ""}（${remote?.source || ""}）`);
+    } else if (!silent) {
+      showToast(`当前已是最新版本（${remote?.short_commit || ""}）`);
+    }
+  } catch (error) {
+    updateError = error.message;
+    if (!silent) {
+      showToast(`检查更新失败：${error.message}`);
+    }
+  } finally {
+    updateBusy = "";
+    renderUpdatePanel();
+    updateTopbarBadge();
+  }
+}
+
+function confirmUpdateDialog(mode, hasUpdate, remoteSha) {
+  const isDocker = mode === "docker";
+  const title = isDocker ? "拉取最新镜像并重建容器" : "拉取最新版本并重启服务";
+  const desc = isDocker
+    ? `将拉取最新 Docker 镜像（直连失败时自动回退国内加速源），并自动重建当前容器。配置、凭证与日志卷均会保留，期间页面会短暂断开几秒。`
+    : `将拉取 GitHub 最新提交${remoteSha ? `（${remoteSha}）` : ""}，如有依赖变动会自动同步，完成后服务将自动重启并刷新页面。`;
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="updateConfirmTitle">
+        <div class="modal-head">
+          <div>
+            <h2 id="updateConfirmTitle">${escapeHtml(title)}</h2>
+            <p>${escapeHtml(desc)}</p>
+          </div>
+          <button class="ghost icon-only" type="button" data-modal-cancel title="关闭">
+            <svg><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        ${!hasUpdate ? '<p class="task-note">当前检测显示已是最新版本，确认仍要重新拉取吗？</p>' : ""}
+        <div class="modal-actions">
+          <button class="ghost" type="button" data-modal-cancel>取消</button>
+          <button class="primary" type="button" data-modal-confirm>
+            <svg><use href="#i-download"></use></svg>
+            <span>确认更新</span>
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.insertBefore(overlay, document.querySelector(".toast"));
+    const finish = (value) => {
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.querySelectorAll("[data-modal-cancel]").forEach((el) => {
+      el.addEventListener("click", () => finish(false));
+    });
+    overlay.querySelector("[data-modal-confirm]")?.addEventListener("click", () => finish(true));
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) finish(false);
+    });
+    overlay.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") finish(false);
+    });
+  });
+}
+
+async function applyUpdate() {
+  if (updateBusy || updateState?.running) return;
+  const mode = updateState?.local?.mode || "source";
+  const hasUpdate = Boolean(updateState?.check?.has_update);
+  const remoteSha = updateState?.check?.remote?.short_commit || "";
+  const ok = await confirmUpdateDialog(mode, hasUpdate, remoteSha);
+  if (!ok) return;
+
+  updateBusy = "apply";
+  updateError = "";
+  renderUpdatePanel();
+  try {
+    const mirrors = currentUpdateMirrorDraft();
+    const data = await api("/api/update/apply", {
+      method: "POST",
+      body: JSON.stringify({ ...mirrors, force: !hasUpdate }),
+    });
+    updateState = data;
+    showToast(mode === "docker" ? "开始拉取最新镜像…" : "开始拉取最新代码…");
+    startUpdatePolling();
+  } catch (error) {
+    updateError = error.message;
+    showToast(`启动更新失败：${error.message}`);
+  } finally {
+    updateBusy = "";
+    renderUpdatePanel();
+    updateTopbarBadge();
+  }
+}
+
+function startUpdatePolling() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(async () => {
+    try {
+      const data = await api("/api/update/status");
+      updateState = data;
+      updateError = "";
+      renderUpdatePanel();
+      updateTopbarBadge();
+      if (data.status === "restarting") {
+        stopUpdatePolling();
+        waitForServerRestart();
+      } else if (!data.running) {
+        stopUpdatePolling();
+        if (data.status === "error") {
+          showToast(`更新失败：${data.message || "未知错误"}`);
+        } else if (data.message) {
+          showToast(data.message);
+        }
+      }
+    } catch {
+      // Docker 重建或本地重启期间连接中断属于正常现象，转入重启等待
+      stopUpdatePolling();
+      waitForServerRestart();
+    }
+  }, 1500);
+}
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function waitForServerRestart() {
+  if (updateRestartTimer) return;
+  showToast("服务正在重启，恢复后将自动刷新页面…");
+  let attempts = 0;
+  const maxAttempts = 60;
+  const probe = async () => {
+    attempts += 1;
+    try {
+      const resp = await fetch("/api/auth/status", { cache: "no-store" });
+      if (resp.ok) {
+        updateRestartTimer = null;
+        showToast("更新完成，正在刷新页面…");
+        if (typeof window !== "undefined" && window.location?.reload) {
+          window.location.reload();
+        }
+        return;
+      }
+    } catch {
+      // 重启中继续等待
+    }
+    if (attempts < maxAttempts) {
+      updateRestartTimer = setTimeout(probe, 1500);
+    } else {
+      updateRestartTimer = null;
+      showToast("等待服务恢复超时，请手动刷新页面查看状态");
+    }
+  };
+  updateRestartTimer = setTimeout(probe, 3000);
+}
+
+function openUpdatePanel() {
+  switchView("dashboard", { animate: false });
+  const panel = document.querySelector('details.panel[data-panel="update"]');
+  if (panel) {
+    panel.open = true;
+    panel.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function copyUpdateManualCommand() {
+  const cmd = updateState?.manual_command || updateState?.check?.manual_command || "";
+  if (!cmd) return;
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    navigator.clipboard
+      .writeText(cmd)
+      .then(() => showToast("已复制更新命令"))
+      .catch(() => showToast("复制失败，请手动选中复制"));
+  } else {
+    showToast("请手动选中上方命令复制");
+  }
+}
+
+function dismissUpdateBanner() {
+  const commit = String(updateState?.check?.remote?.commit || "").trim();
+  if (commit) {
+    writeDismissedUpdateCommit(commit);
+  }
+  const banner = $("updateBanner");
+  if (banner) {
+    banner.classList.add("is-hidden");
+  }
+  scheduleLogFit();
+}
+
+function bindUpdateEvents() {
+  const badgeBtn = $("updateBadgeBtn");
+  if (badgeBtn) {
+    badgeBtn.addEventListener("click", () => openUpdatePanel());
+  }
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-update-action]");
+    if (!button || button.disabled) return;
+    const action = button.dataset.updateAction;
+    if (action === "check") checkForUpdate();
+    else if (action === "apply") applyUpdate();
+    else if (action === "copy-cmd") copyUpdateManualCommand();
+    else if (action === "open") openUpdatePanel();
+    else if (action === "dismiss-banner") dismissUpdateBanner();
+  });
+  document.addEventListener("change", (event) => {
+    const id = event.target?.id;
+    if (id === "updateCheckOnStart" || id === "updateNotifyOnUpdate" || id === "updateCheckInterval") {
+      if (config) {
+        config.update = {
+          ...(config.update || {}),
+          check_on_start: $("updateCheckOnStart") ? Boolean($("updateCheckOnStart").checked) : Boolean(config.update?.check_on_start ?? true),
+          check_interval_hours: $("updateCheckInterval") ? Number($("updateCheckInterval").value || 6) : Number(config.update?.check_interval_hours ?? 6),
+          notify_on_update: $("updateNotifyOnUpdate") ? Boolean($("updateNotifyOnUpdate").checked) : Boolean(config.update?.notify_on_update ?? true),
+        };
+      }
+      renderUpdatePanel();
+      updateTopbarBadge();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Star 引导弹窗
+// ---------------------------------------------------------------------------
+function readStarPromptState() {
+  if (typeof localStorage === "undefined") {
+    return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+  }
+  try {
+    const raw = localStorage.getItem(STAR_PROMPT_KEY);
+    if (!raw) {
+      return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+    }
+    return {
+      hasRunCheckin: Boolean(parsed.hasRunCheckin),
+      shownCount: Number(parsed.shownCount) || 0,
+      lastShownAt: Number(parsed.lastShownAt) || 0,
+      dismissed: Boolean(parsed.dismissed),
+    };
+  } catch {
+    return { hasRunCheckin: false, shownCount: 0, lastShownAt: 0, dismissed: false };
+  }
+}
+
+function writeStarPromptState(state) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(STAR_PROMPT_KEY, JSON.stringify(state));
+  } catch {
+    // 无痕模式或禁用存储时静默忽略
+  }
+}
+
+function canShowStarPromptOnRevisit(now = Date.now()) {
+  if (starPromptShownThisVisit) return false;
+  const state = readStarPromptState();
+  if (state.dismissed) return false;
+  if (!state.hasRunCheckin) return false;
+  if (state.lastShownAt && now - state.lastShownAt < STAR_MIN_REVISIT_GAP_MS) {
+    return false;
+  }
+  return true;
+}
+
+function queueStarPrompt(delayMs, reason = "revisit") {
+  if (starPromptShownThisVisit || starPromptTimer) return;
+  const state = readStarPromptState();
+  if (state.dismissed) return;
+  starPromptTimer = setTimeout(() => {
+    starPromptTimer = null;
+    if (starPromptShownThisVisit) return;
+    const latest = readStarPromptState();
+    if (latest.dismissed) return;
+    if (reason === "revisit" && !canShowStarPromptOnRevisit()) return;
+    if (!showStarPromptModal()) {
+      // 当前有其他弹窗或登录遮罩打开时稍后再试，避免叠层打断用户操作
+      queueStarPrompt(10 * 1000, reason);
+    }
+  }, delayMs);
+}
+
+function observeCheckinForStarPrompt(scheduler) {
+  const running = Boolean(scheduler?.running);
+  const lastRun = String(scheduler?.last_run || "");
+  const lastError = String(scheduler?.last_error || "");
+  const justFinished =
+    starPromptStatusInitialized &&
+    !running &&
+    (lastSchedulerRunning || (Boolean(lastRun) && lastRun !== lastSchedulerRunAt));
+
+  if (!starPromptStatusInitialized) {
+    starPromptStatusInitialized = true;
+    // 若后台早已执行过签到（例如老用户升级后打开管理界面），同样纳入下次进入延迟提醒
+    if (lastRun && !running) {
+      const state = readStarPromptState();
+      if (!state.hasRunCheckin) {
+        writeStarPromptState({ ...state, hasRunCheckin: true });
+      }
+      if (canShowStarPromptOnRevisit()) {
+        queueStarPrompt(STAR_REVISIT_DELAY_MS, "revisit");
+      }
+    }
+  } else if (justFinished && !lastError) {
+    const state = readStarPromptState();
+    if (!state.hasRunCheckin) {
+      writeStarPromptState({ ...state, hasRunCheckin: true });
+    }
+    if (!state.dismissed && !starPromptShownThisVisit && state.shownCount === 0) {
+      queueStarPrompt(STAR_FIRST_CHECKIN_DELAY_MS, "first_checkin");
+    }
+  }
+
+  lastSchedulerRunning = running;
+  lastSchedulerRunAt = lastRun;
+}
+
+function showStarPromptModal(now = Date.now()) {
+  if (document.querySelector(".modal-overlay") || document.getElementById("authOverlay")) {
+    return false;
+  }
+  starPromptShownThisVisit = true;
+  const current = readStarPromptState();
+  writeStarPromptState({
+    ...current,
+    hasRunCheckin: true,
+    shownCount: current.shownCount + 1,
+    lastShownAt: now,
+  });
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "starPromptOverlay";
+  overlay.innerHTML = `
+    <div class="modal-card star-modal-card" role="dialog" aria-modal="true" aria-labelledby="starPromptTitle">
+      <div class="modal-head">
+        <div class="star-modal-hero">
+          <span class="star-modal-icon" aria-hidden="true">
+            <svg><use href="#i-star"></use></svg>
+          </span>
+          <div>
+            <h2 id="starPromptTitle">觉得米游签好用吗？</h2>
+            <p>免费开源项目，欢迎去 GitHub 点一颗 Star 支持一下！</p>
+          </div>
+        </div>
+        <button class="ghost icon-only" type="button" data-star-action="snooze" title="稍后再说">
+          <svg><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <p class="star-modal-body">
+        如果签到或兑换功能帮到了你，点个 Star 就是对项目持续维护和适配新接口的最大鼓励。
+      </p>
+      <div class="star-modal-actions">
+        <button class="star-modal-dismiss" type="button" data-star-action="dismiss">
+          已 Star，不再提示
+        </button>
+        <div class="star-modal-right">
+          <button class="ghost" type="button" data-star-action="snooze">稍后再说</button>
+          <a
+            class="primary star-modal-cta"
+            href="${GITHUB_REPO_URL}"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-star-action="go"
+          >
+            <svg><use href="#i-star"></use></svg>
+            <span>去 GitHub 点 Star</span>
+          </a>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.insertBefore(overlay, document.querySelector(".toast"));
+
+  const closeWith = (mode) => {
+    const latest = readStarPromptState();
+    const ts = Date.now();
+    if (mode === "go" || mode === "dismiss") {
+      writeStarPromptState({ ...latest, lastShownAt: ts, dismissed: true });
+      showToast(mode === "go" ? "感谢支持！欢迎在 GitHub 点亮 Star" : "感谢支持，后续不再提示");
+    } else {
+      writeStarPromptState({ ...latest, lastShownAt: ts, dismissed: false });
+    }
+    overlay.remove();
+  };
+
+  overlay.querySelectorAll("[data-star-action]").forEach((el) => {
+    el.addEventListener("click", () => closeWith(el.dataset.starAction));
+  });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeWith("snooze");
+  });
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeWith("snooze");
+  });
+  return true;
+}
+
+function scheduleStarPrompt() {
+  if (starPromptTimer) {
+    clearTimeout(starPromptTimer);
+    starPromptTimer = null;
+  }
+  if (canShowStarPromptOnRevisit()) {
+    queueStarPrompt(STAR_REVISIT_DELAY_MS, "revisit");
+  }
+}
+
+function refreshDashboard() {
+  refreshAccountBalances();
+  return Promise.all([loadConfig({ checkUpdate: true }), refreshStatus()]).catch(
+    (error) => showToast(error.message),
+  );
+}
+
 function bindEvents() {
   bindDeviceEvents();
+  bindUpdateEvents();
   document.querySelectorAll("summary button, summary input")
       .forEach((control) => {
         control.addEventListener("click", (event) => event.stopPropagation());
       });
   bindShopEvents();
   document.addEventListener("change", (event) => {
+    if (event.target?.matches?.("[data-account-cloud-game]")) {
+      syncAccountCloudBadge(event.target.closest(".account-row"));
+    }
     if (event.target?.matches?.("[data-autosave]")) {
       scheduleAutoSave();
     }
@@ -3533,16 +4714,14 @@ function bindEvents() {
   document.addEventListener("input", (event) => {
     if (
         event.target?.matches?.(
-            'input[type="time"][data-autosave], input[type="datetime-local"][data-autosave], input[type="number"][data-autosave], input[type="text"][data-autosave], select[data-autosave], [data-account-cloud-token][data-autosave]',
+            'input[type="time"][data-autosave], input[type="datetime-local"][data-autosave], input[type="number"][data-autosave], input[type="text"][data-autosave], select[data-autosave]',
         )
     ) {
       scheduleAutoSave();
     }
   });
   $("refreshBtn").addEventListener("click", () => {
-    Promise.all([loadConfig(), refreshStatus()]).catch((error) =>
-        showToast(error.message),
-    );
+    refreshDashboard();
   });
   $("runBtn").addEventListener("click", () =>
       runNow().catch((error) => showToast(error.message)),
@@ -3562,7 +4741,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("scroll", scheduleLogFit, { passive: true });
   window.addEventListener("resize", scheduleLogFit);
 }
-switchView(activeView);
+switchView(activeView, { animate: false });
 
 // ---------------------------------------------------------------------------
 // 认证流程
@@ -3654,6 +4833,11 @@ function showAuthPage(passwordSet) {
 }
 
 function startApp() {
+  // 首次渲染和重新登录后都按当前账号查询，浏览器后退恢复页面时也更新一次。
+  accountBalances.clear();
+  window.onpageshow = (event) => {
+    if (event.persisted) refreshAccountBalances();
+  };
   initSelectArrows()
   injectArrowSymbol()
   loadConfig()
@@ -3673,6 +4857,7 @@ function startApp() {
       }
     });
   }, 3000);
+  scheduleStarPrompt();
 }
 
 checkAuthAndInit();

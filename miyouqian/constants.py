@@ -59,9 +59,14 @@ DEVICE_FP_URL = "https://public-data-api.mihoyo.com/device-fp/api/getFp"
 
 QRCODE_FETCH_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/createQRLogin"
 QRCODE_QUERY_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/queryQRLoginStatus"
+PASSPORT_WEB_QR_CREATE_URL = f"{PASSPORT_API}/account/ma-cn-passport/web/createQRLogin"
+PASSPORT_WEB_QR_QUERY_URL = f"{PASSPORT_API}/account/ma-cn-passport/web/queryQRLoginStatus"
+PASSPORT_APP_QR_SCAN_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/scanQRLogin"
+PASSPORT_APP_QR_CONFIRM_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/confirmQRLogin"
 LOGIN_CAPTCHA_URL = f"{PASSPORT_API}/account/ma-cn-verifier/verifier/createLoginCaptcha"
 LOGIN_BY_MOBILE_CAPTCHA_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/loginByMobileCaptcha"
 TOKEN_EXCHANGE_URL = f"{PASSPORT_API}/account/ma-cn-session/app/exchange"
+CLOUD_SDK_MDK_VERSION = "2.57.0"
 
 WEBVIEW_CHROME_VERSION = "103.0.5060.129"
 
@@ -122,19 +127,39 @@ GAMES = {
         "act_id": "e202203291431091",
         **luna_endpoints(TAKUMI_API, "bh2"),
     },
+    "planet": {
+        "name": "星布谷地",
+        "role": "种星人",
+        "game_biz": "hyg_cn",
+        "act_id": "e202611241658231",
+        **luna_endpoints(TAKUMI_API, "hyg"),
+        "sign_url": f"{TAKUMI_API}/event/luna/hyg/sign?lang=zh-cn",
+    },
 }
 
 CLOUD_GAMES = {
     "genshin": {
         "name": "云原神",
         "coin_name": "米云币",
+        "game_biz": "hk4e_cn",
+        "app_id": 4,
+        "channel_id": 1,
+        "app_key": "d0d3a7342df2026a70f650b907800111",
+        "passport_app_id": "c76ync6mutq8",
+        "combo_web_login_url": "https://hk4e-sdk.mihoyo.com/hk4e_cn/combo/granter/login/webLogin",
         "sign_url": "https://api-cloudgame.mihoyo.com/hk4e_cg_cn/wallet/wallet/get",
         "host": "api-cloudgame.mihoyo.com",
-        "referer": "https://app.mihoyo.com",
+        "referer": "https://ys.mihoyo.com/",
     },
     "zzz": {
         "name": "云绝区零",
         "coin_name": "邦邦点",
+        "game_biz": "nap_cn",
+        "app_id": 12,
+        "channel_id": 1,
+        "app_key": "8844b676f3268c082a56021d9f47a206",
+        "passport_app_id": "d47umitaylmo",
+        "combo_web_login_url": "https://nap-sdk.mihoyo.com/nap_cn/combo/granter/login/webLogin",
         "sign_url": "https://cg-nap-api.mihoyo.com/nap_cn/cg/wallet/wallet/get",
         "host": "cg-nap-api.mihoyo.com",
         "referer": "",
@@ -193,6 +218,7 @@ CLOUD_GAME_DISABLED_REASONS = {
     "starrail": "云星穹铁道是版本更新赠送 600 分钟，不需要每日签到获取时长",
 }
 
+PLANET_BBS_GID = 10
 BBS_FORUMS = {
     1: {"id": "1", "forum_id": "1", "name": "崩坏3"},
     2: {"id": "2", "forum_id": "26", "name": "原神"},
@@ -202,4 +228,5 @@ BBS_FORUMS = {
     6: {"id": "6", "forum_id": "52", "name": "崩坏：星穹铁道"},
     8: {"id": "8", "forum_id": "57", "name": "绝区零"},
     9: {"id": "9", "forum_id": "948", "name": "崩坏：因缘精灵"},
+    PLANET_BBS_GID: {"id": str(PLANET_BBS_GID), "forum_id": "950", "name": "星布谷地"},
 }

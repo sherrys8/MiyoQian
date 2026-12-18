@@ -46,6 +46,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": ["genshin", "zzz"],
     },
     "bbs": {
+        "smart_mode": True,
         "forums": [5, 2],
         "checkin": True,
         "read": False,
@@ -72,6 +73,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "password": "",
         "public_base": "",
     },
+    "update": {
+        "check_on_start": True,
+        "check_interval_hours": 6,
+        "notify_on_update": True,
+        "github_mirror": "",
+        "ghcr_mirror": "",
+    },
 }
 
 
@@ -86,8 +94,20 @@ def load_config(path: str | pathlib.Path) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise ValueError(f"配置文件格式错误: {config_path}")
     config = merge_dict(copy.deepcopy(DEFAULT_CONFIG), loaded)
+    raw_accounts = config.get("accounts")
+    if isinstance(raw_accounts, dict):
+        raw_accounts = [raw_accounts]
+    legacy_missing_cloud_enabled = {
+        index
+        for index, acc in enumerate(raw_accounts if isinstance(raw_accounts, list) else [])
+        if isinstance(acc, dict) and not (isinstance(acc.get("cloud_games"), dict) and "enabled" in acc["cloud_games"])
+    }
     normalize_config(config)
-    merge_credentials(config, load_credentials(config_path, config))
+    merge_credentials(
+        config,
+        load_credentials(config_path, config),
+        legacy_missing_cloud_enabled=legacy_missing_cloud_enabled,
+    )
     normalize_config(config)
     bind_shop_plan_accounts(config)
     return config
@@ -143,6 +163,22 @@ def normalize_config(config: dict[str, Any]) -> None:
         if account["region"] == REGION_OS and not account["stuid"] and account.get("cookie"):
             # 国际服只有 cookie 一项凭证，UID 直接从里面取，手改凭证文件时也不用另填
             account["stuid"] = guess_uid(str(account["cookie"]))
+        raw_cloud = account.get("cloud_games")
+        if not isinstance(raw_cloud, dict):
+            raw_cloud = {}
+        raw_enabled = raw_cloud.get("enabled")
+        account["cloud_games"] = {
+            "enabled": (
+                normalize_cloud_game_enabled(raw_enabled)
+                if account["region"] == REGION_CN and isinstance(raw_enabled, (list, str))
+                else []
+            ),
+            "tokens": (
+                normalize_cloud_game_tokens(raw_cloud.get("tokens"))
+                if account["region"] == REGION_CN
+                else normalize_cloud_game_tokens({})
+            ),
+        }
     normalize_device(config)
     captcha = config.setdefault("captcha", {})
     captcha["channels"] = normalize_captcha_channels(captcha)
@@ -160,6 +196,15 @@ def normalize_config(config: dict[str, Any]) -> None:
     web.setdefault("port", 5890)
     web.setdefault("password", "")
     web["public_base"] = str(web.get("public_base") or "").strip().rstrip("/")
+    update_cfg = config.setdefault("update", {})
+    if not isinstance(update_cfg, dict):
+        update_cfg = {}
+        config["update"] = update_cfg
+    update_cfg["check_on_start"] = parse_bool(update_cfg.get("check_on_start", True))
+    update_cfg["check_interval_hours"] = normalize_update_interval_hours(update_cfg.get("check_interval_hours", 6))
+    update_cfg["notify_on_update"] = parse_bool(update_cfg.get("notify_on_update", True))
+    update_cfg["github_mirror"] = str(update_cfg.get("github_mirror") or "").strip()
+    update_cfg["ghcr_mirror"] = str(update_cfg.get("ghcr_mirror") or "").strip()
     features = config.setdefault("features", {})
     features.setdefault("game_checkin", True)
     features.setdefault("cloud_game_checkin", False)
@@ -168,6 +213,7 @@ def normalize_config(config: dict[str, Any]) -> None:
     if not isinstance(bbs, dict):
         bbs = {}
         config["bbs"] = bbs
+    bbs["smart_mode"] = parse_bool(bbs.get("smart_mode", True))
     bbs["checkin"] = parse_bool(bbs.get("checkin", True))
     raw_forums = bbs.get("forums")
     if isinstance(raw_forums, list):
@@ -328,7 +374,7 @@ def normalize_cloud_game_enabled(value: Any) -> list[str]:
 
 PUSH_CHANNEL_FIELDS: dict[str, tuple[str, ...]] = {
     "pushplus": ("token", "topic"),
-    # Server酱³（sc3.ft07.com）：SendKey 形如 sctp1234tXXXX，uid 可留空（会从 SendKey 前缀解析）
+    # Server酱 Max（max.ft07.com，SendKey 形如 scx-<uid>-<token>），同时兼容旧版 Server酱³（sctp<uid>t...）；uid 可留空
     "serverchan": ("sendkey", "uid"),
     "qq": ("push_url", "access_token", "send_id", "msg_type", "protocol"),
     # QQ 开放平台官方机器人：与上面的 onebot 版 qq 通道无关，
@@ -340,6 +386,8 @@ PUSH_CHANNEL_FIELDS: dict[str, tuple[str, ...]] = {
     "wecombot": ("webhook", "plain_text"),
     "email": ("smtp_host", "smtp_port", "smtp_user", "smtp_password", "mail_from", "mail_to", "smtp_ssl"),
     "gotify": ("server", "token", "priority"),
+    # MeoW：接收人只由昵称确定，昵称就是路径参数
+    "meow": ("nickname",),
 }
 
 # 通道字段的默认值：取值等于默认值不算「已配置」。
@@ -375,6 +423,7 @@ def normalize_push_channels(push: dict[str, Any]) -> list[dict[str, Any]]:
         "qq",
         "qqbot",
         "gotify",
+        "meow",
     }
     raw_channels = push.get("channels")
     if not isinstance(raw_channels, list):
@@ -499,6 +548,17 @@ def parse_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def normalize_update_interval_hours(value: Any, default: int = 6) -> int:
+    """后台自动检查更新间隔（小时），限制在 1~168 小时之间。"""
+    try:
+        hours = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if hours <= 0:
+        return default
+    return max(1, min(168, hours))
+
+
 def validate_unique_account_uids(config: dict[str, Any]) -> None:
     # 国服和国际服是两套账号体系，UID 只在同一服务器内要求唯一
     seen: dict[tuple[str, str], int] = {}
@@ -618,13 +678,18 @@ def save_credentials(path: pathlib.Path, config: dict[str, Any]) -> None:
         yaml.safe_dump(credentials, file, allow_unicode=True, sort_keys=False)
 
 
-def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> None:
+def merge_credentials(
+    config: dict[str, Any],
+    credentials: dict[str, Any],
+    legacy_missing_cloud_enabled: set[int] | None = None,
+) -> None:
     if not config.get("accounts") and credentials.get("accounts"):
         config["accounts"] = [
             {"name": str(account.get("name") or "")}
             for account in credentials.get("accounts", [])
             if isinstance(account, dict)
         ]
+        legacy_missing_cloud_enabled = set(range(len(config["accounts"])))
     credential_list = [
         account
         for account in credentials.get("accounts", [])
@@ -644,7 +709,8 @@ def merge_credentials(config: dict[str, Any], credentials: dict[str, Any]) -> No
                 account[field] = str(saved.get(field) or "")
             else:
                 account.setdefault(field, "")
-        merge_account_cloud_game_credentials(account, saved)
+        migrate_enabled = bool(legacy_missing_cloud_enabled and index in legacy_missing_cloud_enabled)
+        merge_account_cloud_game_credentials(account, saved, migrate_enabled=migrate_enabled)
 
 
 def strip_credentials(config: dict[str, Any]) -> dict[str, Any]:
@@ -652,26 +718,70 @@ def strip_credentials(config: dict[str, Any]) -> dict[str, Any]:
     for account in public_config.get("accounts", []):
         for field in SENSITIVE_ACCOUNT_FIELDS:
             account.pop(field, None)
-        account.pop("cloud_games", None)
+        if account_region(account) == REGION_OS:
+            account.pop("cloud_games", None)
+        else:
+            raw_cloud = account.get("cloud_games")
+            raw_enabled = raw_cloud.get("enabled") if isinstance(raw_cloud, dict) else []
+            account["cloud_games"] = {
+                "enabled": normalize_cloud_game_enabled(raw_enabled) if isinstance(raw_enabled, (list, str)) else []
+            }
     return public_config
 
 
-def merge_account_cloud_game_credentials(account: dict[str, Any], saved: dict[str, Any] | None) -> None:
+def merge_account_cloud_game_credentials(
+    account: dict[str, Any],
+    saved: dict[str, Any] | None,
+    *,
+    migrate_enabled: bool = False,
+) -> None:
     if saved and isinstance(saved.get("cloud_games"), dict):
         saved_tokens = normalize_cloud_game_tokens((saved.get("cloud_games") or {}).get("tokens", {}))
     else:
-        saved_tokens = {}
+        saved_tokens = normalize_cloud_game_tokens({})
     cloud_games = account.setdefault("cloud_games", {})
     if not isinstance(cloud_games, dict):
         cloud_games = {}
         account["cloud_games"] = cloud_games
     cloud_games["tokens"] = saved_tokens
+    if migrate_enabled and account_region(account) == REGION_CN and not cloud_games.get("enabled"):
+        cloud_games["enabled"] = [key for key in SUPPORTED_CLOUD_GAME_KEYS if saved_tokens.get(key, "").strip()]
+
+
+def preserve_account_cloud_tokens(old_config: dict[str, Any], new_config: dict[str, Any]) -> None:
+    """云游戏 token 完全由服务端通过米游社 stoken 自动换取并缓存；
+    页面保存配置时只提交勾选项，服务端按国服 stuid 保留已有缓存，避免被覆盖清空。"""
+    old_accounts = old_config.get("accounts") or []
+    for account in new_config.get("accounts") or []:
+        if not isinstance(account, dict):
+            continue
+        cloud_games = account.setdefault("cloud_games", {})
+        if not isinstance(cloud_games, dict):
+            cloud_games = {}
+            account["cloud_games"] = cloud_games
+        if account_region(account) != REGION_CN:
+            cloud_games["tokens"] = normalize_cloud_game_tokens({})
+            continue
+        uid = str(account.get("stuid") or "").strip()
+        old_index = find_account_index_by_stuid(old_accounts, uid) if uid else None
+        if old_index is None:
+            cloud_games["tokens"] = normalize_cloud_game_tokens({})
+            continue
+        old_cloud = old_accounts[old_index].get("cloud_games")
+        old_tokens = old_cloud.get("tokens") if isinstance(old_cloud, dict) else {}
+        cloud_games["tokens"] = normalize_cloud_game_tokens(old_tokens)
 
 
 def credentials_path(config_path: str | pathlib.Path, config: dict[str, Any]) -> pathlib.Path:
     storage = config.get("storage", {})
     data_dir = resolve_storage_path(config_path, str(storage.get("data_dir") or "data"))
     return data_dir / str(storage.get("credentials_file") or "credentials.yaml")
+
+
+def update_notify_state_path(config_path: str | pathlib.Path, config: dict[str, Any]) -> pathlib.Path:
+    storage = config.get("storage", {})
+    data_dir = resolve_storage_path(config_path, str(storage.get("data_dir") or "data"))
+    return data_dir / "update_notify_state.json"
 
 
 def log_path(config_path: str | pathlib.Path, config: dict[str, Any]) -> pathlib.Path:

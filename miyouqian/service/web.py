@@ -9,9 +9,12 @@ import hashlib
 import io
 import json
 import mimetypes
+import os
 import pathlib
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +29,7 @@ import qrcode
 from ..auth.login import AigisRequired, CaptchaLogin, QRLogin, _QrRefreshed
 from ..core import cookies
 from ..core import device as devicelib
+from ..core import updater as updaterlib
 from ..core.config import (
     PUSH_CHANNEL_DEFAULTS,
     PUSH_CHANNEL_FIELDS,
@@ -36,8 +40,10 @@ from ..core.config import (
     log_path,
     normalize_config,
     normalize_push_channels,
+    preserve_account_cloud_tokens,
     preserve_shop_plan_runtime,
     save_config,
+    update_notify_state_path,
     validate_unique_account_uids,
 )
 from ..core.http import ApiClient
@@ -50,7 +56,7 @@ from ..overseas.checkin import probe_hoyolab_cookie
 from ..overseas.cookie import parse_hoyolab_cookie
 from ..tasks.shop_exchange import BJT, ShopExchange
 from .exchange_scheduler import ExchangeScheduler
-from .notifier import send_push, send_task_push, send_exchange_push, push_channels
+from .notifier import send_push, send_task_push, send_exchange_push, send_update_push, push_channels
 from .runner import run_tasks
 from .scheduler import DailyScheduler
 
@@ -67,6 +73,11 @@ QQ_BIND_TIMEOUT = 90
 AVATAR_CACHE_SECONDS = 24 * 3600
 AVATAR_RETRY_SECONDS = 300
 AVATAR_MAX_UIDS = 20
+
+# 自动检查更新：启动延迟、失败重试间隔、进入页面自动检测的防抖窗口
+UPDATE_STARTUP_DELAY_SECONDS = 2.0
+UPDATE_RETRY_ON_ERROR_SECONDS = 15 * 60
+UPDATE_PAGE_CHECK_COOLDOWN_SECONDS = 30.0
 
 # ---------------------------------------------------------------------------
 # 密码认证工具
@@ -132,6 +143,27 @@ class WebApp:
         self._sessions: dict[str, float] = {}
         # uid -> (过期时间, 头像地址)，空地址表示这次没取到
         self._avatar_cache: dict[str, tuple[float, str]] = {}
+        self._update_stop = threading.Event()
+        self._update_wake = threading.Event()
+        self._update_thread: threading.Thread | None = None
+        self._update_check_lock = threading.Lock()
+        self._last_update_check_monotonic = 0.0
+        self._next_update_check_monotonic = 0.0
+        self._update_last_logged_commit = ""
+        self._update_last_notified_commit = self._load_notified_commit()
+        self.update_state: dict[str, Any] = {
+            "running": False,
+            "checking": False,
+            "status": "idle",
+            "message": "",
+            "check": None,
+            "result": None,
+            "last_error": "",
+            "next_check_at": "",
+            "notified_commit": self._update_last_notified_commit,
+        }
+        self._server: ThreadingHTTPServer | None = None
+        self._restart_requested = False
 
     def _ensure_password_hashed(self) -> None:
         web = self.config.get("web", {})
@@ -198,8 +230,80 @@ class WebApp:
     def start(self) -> None:
         self.scheduler.start()
         self.exchange_scheduler.start()
+        self._update_stop.clear()
+        self._update_wake.clear()
+        if not (self._update_thread and self._update_thread.is_alive()):
+            self._update_thread = threading.Thread(
+                target=self._update_check_loop,
+                name="miyouqian-update-watcher",
+                daemon=True,
+            )
+            self._update_thread.start()
+
+    def _update_interval_seconds(self) -> int:
+        with self.lock:
+            cfg = self.config.get("update") or {}
+            hours = int(cfg.get("check_interval_hours", 6) or 6)
+        return max(1, min(168, hours)) * 3600
+
+    def _set_next_update_check(self, delay_seconds: float | None) -> None:
+        if delay_seconds is None:
+            with self.lock:
+                self._next_update_check_monotonic = 0.0
+                self.update_state["next_check_at"] = ""
+            return
+        delay = max(0.0, float(delay_seconds))
+        next_wall = datetime.fromtimestamp(time.time() + delay).strftime("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            self._next_update_check_monotonic = time.monotonic() + delay
+            self.update_state["next_check_at"] = next_wall
+
+    def _update_check_loop(self) -> None:
+        if self._update_stop.wait(timeout=UPDATE_STARTUP_DELAY_SECONDS):
+            return
+        while not self._update_stop.is_set():
+            with self.lock:
+                cfg = copy.deepcopy(self.config.get("update") or {})
+                next_due = self._next_update_check_monotonic
+                last_checked = self._last_update_check_monotonic
+            enabled = bool(cfg.get("check_on_start", True))
+            if not enabled:
+                self._set_next_update_check(None)
+                self._update_wake.wait(timeout=60.0)
+                self._update_wake.clear()
+                continue
+
+            now_mono = time.monotonic()
+            interval_sec = self._update_interval_seconds()
+            if next_due <= 0.0:
+                if last_checked <= 0.0:
+                    due = now_mono
+                else:
+                    remaining = max(0.0, (last_checked + interval_sec) - now_mono)
+                    self._set_next_update_check(remaining)
+                    due = now_mono + remaining
+            else:
+                due = next_due
+
+            wait_sec = due - now_mono
+            if wait_sec > 0:
+                if self._update_wake.wait(timeout=min(wait_sec, 60.0)):
+                    self._update_wake.clear()
+                continue
+
+            try:
+                self.check_update(silent=True, auto=True, allow_cached=False)
+                self._set_next_update_check(self._update_interval_seconds())
+            except Exception as exc:
+                self.log(f"后台自动检查更新失败: {exc}", "update")
+                retry_sec = min(self._update_interval_seconds(), UPDATE_RETRY_ON_ERROR_SECONDS)
+                self._set_next_update_check(retry_sec)
 
     def stop(self) -> None:
+        self._update_stop.set()
+        self._update_wake.set()
+        if self._update_thread and self._update_thread.is_alive():
+            self._update_thread.join(timeout=2)
         self.scheduler.stop()
         self.exchange_scheduler.stop()
 
@@ -290,26 +394,37 @@ class WebApp:
             logs = list(self.logs[-300:])
             login_state = dict(self.login_state)
             shop_exchange = copy.deepcopy(self.config.get("shop_exchange", {}))
+            update_snapshot = copy.deepcopy(self.update_state)
         return {
             "scheduler": self.scheduler.status(),
             "exchange_scheduler": self.exchange_scheduler.status(),
             "shop_exchange": shop_exchange,
             "login": login_state,
             "logs": logs,
+            "update": update_snapshot,
         }
 
     def get_config(self) -> dict[str, Any]:
         with self.lock:
-            return json.loads(json.dumps(self.config, ensure_ascii=False))
+            payload = json.loads(json.dumps(self.config, ensure_ascii=False))
+        for account in payload.get("accounts", []):
+            cloud = account.get("cloud_games")
+            if isinstance(cloud, dict):
+                cloud.pop("tokens", None)
+        return payload
 
     def set_config(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
             raise ValueError("配置必须是 JSON 对象")
         normalize_config(payload)
+        update_cfg = payload.get("update") or {}
+        update_cfg["github_mirror"] = updaterlib.normalize_github_mirror(update_cfg.get("github_mirror", ""))
+        update_cfg["ghcr_mirror"] = updaterlib.normalize_ghcr_mirror(update_cfg.get("ghcr_mirror", ""))
         validate_unique_account_uids(payload)
         with self.lock:
             old_config = copy.deepcopy(self.config)
             preserve_push_channel_secrets(old_config, payload)
+            preserve_account_cloud_tokens(old_config, payload)
             preserve_shop_plan_runtime(old_config, payload)
             # 设备档案只通过「设备信息」的专用接口改；页面里那份可能是旧的，
             # 照单全收会把刚申请到的 device_fp 覆盖掉
@@ -324,6 +439,16 @@ class WebApp:
             configure_logger(self.log_file)
             self.scheduler.reload(self.config)
             self.exchange_scheduler.reload(self.config)
+            old_update = old_config.get("update") or {}
+            new_update = self.config.get("update") or {}
+            if (
+                old_update.get("check_on_start") != new_update.get("check_on_start")
+                or old_update.get("check_interval_hours") != new_update.get("check_interval_hours")
+            ):
+                self._next_update_check_monotonic = 0.0
+                if not new_update.get("check_on_start", True):
+                    self.update_state["next_check_at"] = ""
+                self._update_wake.set()
             # AppID/AppSecret 可能刚被改过，正在跑的绑定用的还是旧凭证，结果不可信
             if self.qq_bind_state.get("running"):
                 self._qq_bind_cancel.set()
@@ -480,6 +605,21 @@ class WebApp:
             view = devicelib.device_view(self.config["device"])
         self.log(f"已重新生成虚拟设备: {view['name']}", "device")
         return {"device": view}
+
+    def account_points(self, uid: str) -> dict[str, Any]:
+        with self.lock:
+            index = find_account_index_by_stuid(self.config.get("accounts") or [], uid)
+            if index is None:
+                raise ValueError("未找到国服账号")
+            config = copy.deepcopy(self.config)
+        account = config["accounts"][index]
+        cookie_before = str(account.get("cookie") or "")
+        if not cookie_before.strip():
+            raise ValueError("账号未登录")
+        with ApiClient(timeout=8.0) as client:
+            points = ShopExchange(client, config, account).points()
+        self._keep_refreshed_cookie(account, cookie_before)
+        return {"points": points}
 
     def shop_account_meta(self, account_index: int, game_biz: str = "") -> dict[str, Any]:
         account = self._account_by_index(account_index)
@@ -801,7 +941,7 @@ class WebApp:
             if self.login_state.get("running"):
                 raise RuntimeError("扫码登录正在进行")
         with ApiClient() as client:
-            login = CaptchaLogin(client, self._login_device(client))
+            login = self._captcha_login(client)
             result = login.create_captcha(phone, aigis)
         self.log(f"账号 {account_name} 已发送验证码", "auth")
         return result
@@ -828,7 +968,7 @@ class WebApp:
             if self.login_state.get("running"):
                 raise RuntimeError("扫码登录正在进行")
         with ApiClient() as client:
-            login = CaptchaLogin(client, self._login_device(client))
+            login = self._captcha_login(client)
             token_data = login.login_by_mobile_captcha(phone, captcha, action_type, aigis)
             account_data = self._complete_login_data(login, token_data)
         account = self._save_login_account(account_index, account_snapshot, account_data, draft)
@@ -894,6 +1034,16 @@ class WebApp:
             "message": message,
             "account_data": account_data,
         }
+
+    def _captcha_login(self, client: ApiClient) -> CaptchaLogin:
+        with self.lock:
+            captcha_config = {"captcha": copy.deepcopy(self.config.get("captcha") or {})}
+        return CaptchaLogin(
+            client,
+            self._login_device(client),
+            captcha_config,
+            lambda message: self.log(message, "auth"),
+        )
 
     def _login_device(self, client: ApiClient) -> dict[str, Any]:
         """登录用的设备档案快照。fp 先尽量申请好；申请不到就不带这个头，不拿随机串顶替。"""
@@ -1163,6 +1313,245 @@ class WebApp:
         self._qq_bind_cancel.set()
         self.log("已请求取消 QQ OpenID 绑定", "push")
 
+    # -----------------------------------------------------------------------
+    # 检查更新与自动更新
+    # -----------------------------------------------------------------------
+    def _load_notified_commit(self) -> str:
+        path = update_notify_state_path(self.config_path, self.config)
+        if not path.is_file():
+            return ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return str(data.get("commit") or "").strip().lower()
+        except Exception:
+            pass
+        return ""
+
+    def _save_notified_commit(self, commit: str) -> None:
+        if not commit:
+            return
+        with self.lock:
+            path = update_notify_state_path(self.config_path, self.config)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "commit": commit,
+                "notified_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _maybe_notify_update(self, info: dict[str, Any]) -> str:
+        """首次自动发现新提交时，按配置通过已启用的推送通道发送提醒（同一提交仅推一次）。"""
+        if not info.get("has_update"):
+            return ""
+        remote = info.get("remote") if isinstance(info.get("remote"), dict) else {}
+        remote_commit = str(remote.get("commit") or "").strip().lower()
+        if not remote_commit:
+            return ""
+        with self.lock:
+            cfg = copy.deepcopy(self.config)
+            already_notified = self._update_last_notified_commit
+        update_cfg = cfg.get("update") or {}
+        if not update_cfg.get("notify_on_update", True):
+            return ""
+        if remote_commit == already_notified:
+            return ""
+        push_cfg = cfg.get("push") or {}
+        if not push_cfg.get("enable") or not push_channels(push_cfg):
+            return ""
+
+        result = send_update_push(cfg, info)
+        if result:
+            self.log(result, "update")
+            if "成功" in result:
+                with self.lock:
+                    self._update_last_notified_commit = remote_commit
+                    self.update_state["notified_commit"] = remote_commit
+                self._save_notified_commit(remote_commit)
+        return result
+
+    def _update_mirrors(self, payload: dict[str, Any] | None = None) -> tuple[str, str]:
+        with self.lock:
+            cfg = copy.deepcopy(self.config.get("update") or {})
+        raw_gh = payload.get("github_mirror") if isinstance(payload, dict) and "github_mirror" in payload else cfg.get("github_mirror", "")
+        raw_ghcr = payload.get("ghcr_mirror") if isinstance(payload, dict) and "ghcr_mirror" in payload else cfg.get("ghcr_mirror", "")
+        return updaterlib.normalize_github_mirror(str(raw_gh or "")), updaterlib.normalize_ghcr_mirror(str(raw_ghcr or ""))
+
+    def update_status(self) -> dict[str, Any]:
+        with self.lock:
+            state = copy.deepcopy(self.update_state)
+            cfg = copy.deepcopy(self.config.get("update") or {})
+            push_ready = bool((self.config.get("push") or {}).get("enable")) and bool(
+                push_channels(self.config.get("push") or {})
+            )
+        local = updaterlib.get_local_version()
+        state["local"] = local
+        state["config"] = cfg
+        state["push_ready"] = push_ready
+        state["manual_command"] = (
+            updaterlib.build_docker_manual_command(
+                local.get("image") or updaterlib.GHCR_DEFAULT_IMAGE,
+                ghcr_mirror=str(cfg.get("ghcr_mirror") or ""),
+            )
+            if local.get("mode") == "docker"
+            else ""
+        )
+        return state
+
+    def check_update(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        silent: bool = False,
+        auto: bool = False,
+        allow_cached: bool = False,
+    ) -> dict[str, Any]:
+        gh_mirror, ghcr_mirror = self._update_mirrors(payload)
+        with self._update_check_lock:
+            if allow_cached:
+                with self.lock:
+                    cached = copy.deepcopy(self.update_state.get("check"))
+                    age = time.monotonic() - self._last_update_check_monotonic
+                if cached and self._last_update_check_monotonic > 0 and age < UPDATE_PAGE_CHECK_COOLDOWN_SECONDS:
+                    if auto and cached.get("has_update"):
+                        self._maybe_notify_update(cached)
+                    return cached
+
+            if not silent:
+                self.log("正在检查 GitHub 最新提交…", "update")
+            with self.lock:
+                self.update_state["checking"] = True
+            try:
+                info = updaterlib.check_for_updates(github_mirror=gh_mirror, ghcr_mirror=ghcr_mirror)
+            except Exception as exc:
+                with self.lock:
+                    self.update_state["checking"] = False
+                    self.update_state["last_error"] = str(exc)
+                raise
+
+            now_mono = time.monotonic()
+            with self.lock:
+                self._last_update_check_monotonic = now_mono
+                self.update_state["checking"] = False
+                self.update_state["last_error"] = ""
+                self.update_state["check"] = info
+                if not self.update_state.get("running") and self.update_state.get("status") not in ("restarting",):
+                    self.update_state["status"] = "checked"
+                    self.update_state["message"] = (
+                        f"发现新版本 {info['remote']['short_commit']}" if info["has_update"] else "当前已是最新版本"
+                    )
+                should_log_discovery = False
+                remote = info["remote"]
+                remote_commit = str(remote.get("commit") or "").strip().lower()
+                if silent and info["has_update"] and remote_commit and remote_commit != self._update_last_logged_commit:
+                    self._update_last_logged_commit = remote_commit
+                    should_log_discovery = True
+
+            if not silent:
+                if info["has_update"]:
+                    self.log(f"检查更新完成：发现新提交 {remote['short_commit']}（来源：{remote['source']}）", "update")
+                else:
+                    self.log(f"检查更新完成：当前已是最新版本（{remote['short_commit']}，来源：{remote['source']}）", "update")
+            elif should_log_discovery:
+                self.log(
+                    f"检测到新版本 {remote.get('short_commit', '')}（{remote.get('commit_message', '')}），可在「版本更新」卡片一键更新",
+                    "update",
+                )
+
+            if auto and info.get("has_update"):
+                self._maybe_notify_update(info)
+            return info
+
+    def start_update(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        gh_mirror, ghcr_mirror = self._update_mirrors(payload)
+        force = bool(payload.get("force")) if isinstance(payload, dict) else False
+        if self.scheduler.status().get("running"):
+            raise RuntimeError("签到任务正在运行，请等待完成后再更新")
+        if self.exchange_scheduler.status().get("running_plans"):
+            raise RuntimeError("有兑换计划正在执行，请等待完成后再更新")
+        with self.lock:
+            if self.update_state.get("running"):
+                raise RuntimeError("更新正在进行中，请勿重复操作")
+            self.update_state.update(
+                {
+                    "running": True,
+                    "status": "updating",
+                    "message": "准备开始更新…",
+                    "result": None,
+                }
+            )
+        threading.Thread(
+            target=self._update_worker,
+            args=(gh_mirror, ghcr_mirror, force),
+            name="miyouqian-updater",
+            daemon=True,
+        ).start()
+        self.log("开始执行版本更新", "update")
+        return self.update_status()
+
+    def _update_worker(self, gh_mirror: str, ghcr_mirror: str, force: bool) -> None:
+        def on_progress(message: str) -> None:
+            with self.lock:
+                self.update_state["message"] = message
+            self.log(message, "update")
+
+        try:
+            result = updaterlib.apply_update(
+                github_mirror=gh_mirror,
+                ghcr_mirror=ghcr_mirror,
+                force=force,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            with self.lock:
+                self.update_state.update(
+                    {
+                        "running": False,
+                        "status": "error",
+                        "message": str(exc),
+                        "result": None,
+                    }
+                )
+            self.log(f"更新失败: {exc}", "update")
+            return
+
+        if result.get("updated") and result.get("restart_required"):
+            restart_msg = (
+                result["message"]
+                if result.get("mode") == "docker"
+                else f"{result['message']}，正在重启服务…"
+            )
+            with self.lock:
+                self.update_state.update(
+                    {
+                        "running": False,
+                        "status": "restarting",
+                        "message": restart_msg,
+                        "result": result,
+                    }
+                )
+            self.log(restart_msg, "update")
+            if result.get("mode") != "docker" and self._server is not None:
+                # 留一点时间让前端轮询拿到 restarting 状态，再优雅停服并拉起新进程
+                time.sleep(1.5)
+                self._restart_requested = True
+                self._server.shutdown()
+            return
+
+        with self.lock:
+            self.update_state.update(
+                {
+                    "running": False,
+                    "status": "success",
+                    "message": result.get("message") or "更新完成",
+                    "result": result,
+                }
+            )
+        self.log(result.get("message") or "更新完成", "update")
+
 
 def make_qr_data_uri(text: str) -> str:
     image = qrcode.make(text)
@@ -1416,6 +1805,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 self.send_json(self.app.status())
                 return
+            if path == "/api/account/points":
+                self.send_json(self.app.account_points(first_query(query, "uid", "")))
+                return
             if path == "/api/account/avatars":
                 uids = [uid.strip() for uid in first_query(query, "uids").split(",")]
                 self.send_json(self.app.account_avatars(uids))
@@ -1439,6 +1831,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/qqbot/bind/status":
                 self.send_json(self.app.qq_bind_status())
+                return
+            if path == "/api/update/status":
+                self.send_json(self.app.update_status())
                 return
             self.serve_static(path)
         except Exception as exc:
@@ -1487,6 +1882,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/qqbot/bind/cancel":
                 self.app.cancel_qq_bind()
                 self.send_json({"ok": True})
+                return
+            if path == "/api/update/check":
+                is_auto = bool(payload.get("auto")) if isinstance(payload, dict) else False
+                info = self.app.check_update(
+                    payload,
+                    silent=is_auto,
+                    auto=is_auto,
+                    allow_cached=is_auto,
+                )
+                self.send_json({"ok": True, **self.app.update_status(), "check": info})
+                return
+            if path == "/api/update/apply":
+                state = self.app.start_update(payload)
+                self.send_json({"ok": True, **state})
                 return
             if path == "/api/run":
                 self.app.log("收到手动执行请求", "web")
@@ -1685,6 +2094,7 @@ def serve(config_path: pathlib.Path, host: str, port: int) -> None:
         app.log("您设置了监听外网，访问 Web 控制台时将校验外网访问密码，请您妥善设置并保管外网访问密码！", "auth")
     server, actual_port = create_server(host, port)
     app.port = actual_port
+    app._server = server
     if actual_port != port:
         app.log(f"端口 {port} 被占用，已切换到 {actual_port}", "startup")
     app.start()
@@ -1707,6 +2117,13 @@ def serve(config_path: pathlib.Path, host: str, port: int) -> None:
         app.stop()
         server.server_close()
         app.log("Web 控制台已停止", "startup")
+
+    if app._restart_requested:
+        app.log("正在重新启动米游签进程以加载新版本…", "update")
+        if os.name == "posix":
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        else:
+            subprocess.Popen([sys.executable, *sys.argv], close_fds=True)
 
 
 def create_server(host: str, port: int) -> tuple[ThreadingHTTPServer, int]:

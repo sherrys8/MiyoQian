@@ -105,28 +105,26 @@ ltuid_v2=你的数字ID; ltoken_v2=v2_xxxxxxxx
 
 ## 云游戏签到
 
-云游戏签到默认关闭，当前支持：
+云游戏签到默认关闭，仅对国服账号生效（国际服账号会自动跳过），当前支持：
 
 | 云游戏 | 配置名 | 状态 |
 | --- | --- | --- |
-| 云原神 | `genshin` | 支持 |
-| 云绝区零 | `zzz` | 支持 |
+| 云原神 | `genshin` | 支持（自动获取与续期） |
+| 云绝区零 | `zzz` | 支持（自动获取与续期） |
 | 云星穹铁道 | `starrail` | 不可选，云星穹铁道是版本更新赠送 600 分钟，不需要每日签到获取时长 |
 
-云游戏接口使用 `x-rpc-combo_token`，不是普通米游社 cookie。云游戏 Token 按账号单独配置：先在任务配置里打开总开关，选择要执行的云游戏，再点账号行里扫码登录按钮后面的云游戏图标，填写云原神或云绝区零对应 Token。整体启用后，未选择具体云游戏或未配置对应 Token 的账号会自动跳过。
+无需再手动抓包填写 `x-rpc-combo_token`。配置方式如下：
 
-云游戏 Token 获取方法（参考 MihoyoBBSTools）：
+1. 先确保国服账号已通过米游社 APP 扫码或短信验证码登录（保存有有效的 `v2 stoken`）。
+2. 在「任务配置 -> 云游戏签到」中开启总开关，并勾选允许执行的云游戏。
+3. 在账号卡片中点击「云游戏凭证」，在下方多选勾选该账号需要签到的云游戏（云原神 / 云绝区零；云星穹铁道保持不可勾选）。
 
-1. 云绝区零无网页版需抓包获取，参考 https://bili33.top/posts/MHYY-AutoCheckin-Manual-Gen2/#%E9%85%8D%E7%BD%AE%E8%8E%B7%E5%8F%96；云原神在浏览器打开[对应云游戏网页](https://ys.mihoyo.com/cloud/#/)并登录账号。
-2. 打开开发者工具，切到 `Network` / `网络`。
-3. 刷新页面或进入钱包/时长页面，过滤 `wallet/wallet/get`。
-4. 点开返回成功的请求，在请求头里复制 `X-Rpc-Combo_token` 的值。
-5. 回到米游签账号行，点击云游戏图标，把值填到对应游戏的 Token 输入框。
+执行签到时，米游签会直接通过账号已有的米游社凭证自动换取对应云游戏的 `x-rpc-combo_token` 并缓存到 `data/credentials.yaml`；后续云游戏凭证过期返回 `-100` 时会自动重新换取并重试签到，除非账号本身的米游社登录凭证（`stoken`）也已失效（此时只需重新登录一次米游社账号即可）。临时网关错误（502、503、504）会自动重试一次。
 
-云原神和云绝区零的 Token 不通用，需要分别复制。这个 Token 属于敏感凭证，存储在 `data/credentials.yaml` 中：
+配置示例（`config.yaml`）：
 
 ```yaml
-# config.yaml - 配置启用哪些云游戏
+# config.yaml - 开启云游戏签到，并按账号勾选需要签到的云游戏
 features:
   cloud_game_checkin: true
 
@@ -135,14 +133,15 @@ cloud_games:
     - genshin
     - zzz
 
-# data/credentials.yaml - 存储 token 凭据
 accounts:
   - name: main
     cloud_games:
-      tokens:
-        genshin: "云原神 x-rpc-combo_token"
-        zzz: "云绝区零 x-rpc-combo_token"
+      enabled:
+        - genshin
+        - zzz
 ```
+
+自动换取的云游戏凭证会由程序自动写入 `data/credentials.yaml` 缓存，不需要手动编辑。
 
 ## 米游社商品兑换
 
@@ -272,7 +271,9 @@ A: 绑定该账号的计划会被停用并显示「账号已删除」，其他�
 
 ## 米游币任务
 
-米游币任务默认关闭，需要时手动开启。可执行的任务包括：
+米游币任务总开关默认关闭。启用后，智能模式会按每个国服账号的任务列表和进度，只执行尚未完成的任务。首次安装和升级时，智能模式默认开启，原有总开关和手动勾选会保留。
+
+智能模式下仍可选择版块。关闭智能模式后，可以手动选择以下任务。
 
 - 社区签到
 - 看帖
@@ -313,6 +314,10 @@ docker run -d --name miyouqian --restart unless-stopped --init \
 ```bash
 docker compose pull && docker compose up -d
 ```
+
+> 国内直连 `ghcr.io` 失败时，可将 `docker-compose.yml` 中的 `image:` 替换为南京大学镜像源 `ghcr.nju.edu.cn/marchen-orz/miyouqian:latest`。
+>
+> `docker-compose.image.yml` 默认挂载了 `/var/run/docker.sock`，可直接在 Web 控制台「版本更新」面板（或命令行 `python main.py update`）检测 GitHub 最新提交并一键拉取新镜像、自动重建容器（拉取失败时会自动回退国内加速源）；如不需要容器内自动更新，注释掉 `/var/run/docker.sock` 挂载行即可。
 
 配置、凭证和日志都在 `miyouqian_state` 卷里，更新镜像不会丢。可用的标签：
 
@@ -542,16 +547,18 @@ cd 米游社签到
 
 ```powershell
 uv venv --python 3.11
-uv sync
+uv sync --frozen
 ```
 
-这会在项目目录下创建 `.venv`，并安装项目运行所需依赖。日常使用时不需要手动激活虚拟环境，后续命令直接通过 `uv run` 执行即可。
+这会在项目目录下创建 `.venv`，并按 `uv.lock` 安装项目运行所需依赖。日常使用时不需要手动激活虚拟环境，后续命令直接通过 `uv run` 执行即可。
 
 如果下载依赖很慢，可以临时使用镜像源：
 
 ```powershell
 uv sync --index-url https://pypi.tuna.tsinghua.edu.cn/simple
 ```
+
+使用镜像源或不同版本的 uv 时，uv 可能会自动改写 `uv.lock`。这属于正常现象，WebUI 的检查更新不会把它当作本地修改，一键更新前也会自动还原。
 
 ### 4. 启动 Web 控制台
 
@@ -824,6 +831,8 @@ accounts:
 
 ### 游戏社区签到
 
+星布谷地国服可在 Web 控制台勾选，或将 `planet` 加到 `games.enabled`。
+
 如果你想手动指定游戏，可以编辑：
 
 ```yaml
@@ -852,35 +861,26 @@ features:
   cloud_game_checkin: true
 ```
 
-选择要执行的云游戏：
+选择全局允许执行的云游戏，并在 `accounts` 下为各账号勾选要签到的云游戏：
 
 ```yaml
 cloud_games:
   enabled:
     - genshin
     - zzz
-```
 
-在 `data/credentials.yaml` 中为每个账号填写云游戏 Token：
-
-```yaml
 accounts:
   - name: main
     cloud_games:
-      tokens:
-        genshin: "云原神 x-rpc-combo_token"
-        zzz: ""
+      enabled:
+        - genshin
+        - zzz
 ```
 
-云游戏 Token 获取方法：
-
-1. 云绝区零无网页版需抓包获取，参考 https://bili33.top/posts/MHYY-AutoCheckin-Manual-Gen2/#%E9%85%8D%E7%BD%AE%E8%8E%B7%E5%8F%96；云原神在浏览器打开[对应云游戏网页](https://ys.mihoyo.com/cloud/#/)并登录账号。
-2. 打开开发者工具，切到 `Network` / `网络`。
-3. 刷新页面或进入钱包/时长页面，过滤 `wallet/wallet/get`。
-4. 点开返回成功的请求，在请求头里复制 `X-Rpc-Combo_token` 的值。
-5. 回到米游签账号行，点击云游戏图标，把值填到对应游戏的 Token 输入框。
-
-云原神和云绝区零的 Token 不通用，需要分别复制。云星穹铁道会在 Web 控制台中显示为不可选状态，原因是云星穹铁道是版本更新赠送 600 分钟，不需要每日签到获取时长。未选择具体云游戏或未配置对应 Token 的账号会在整体启用后跳过。
+云游戏签到无需手动抓包填写 `x-rpc-combo_token`：
+- 只要国服账号已通过米游社扫码或短信验证码登录（持有有效 `v2 stoken`），签到时会自动通过米游社登录换取云原神、云绝区零凭证并缓存到 `data/credentials.yaml`；
+- 云游戏凭证失效（`-100`）时会自动重新刷新并重试签到；只有米游社凭证本身失效时，才需要重新登录米游社账号；
+- 云星穹铁道在 Web 控制台中保持不可勾选状态（版本更新赠送 600 分钟，无需每日签到）；未勾选任何云游戏的账号会在执行时自动跳过。
 
 ### 米游币任务
 
@@ -895,6 +895,7 @@ features:
 
 ```yaml
 bbs:
+  smart_mode: true
   forums:
     - 5
     - 2
@@ -908,6 +909,8 @@ bbs:
     - 3
 ```
 
+`smart_mode` 开启时，程序忽略 `checkin`、`read`、`like`、`share` 的手动选择，按任务接口返回的目标次数减去已完成次数。未返回目标次数时，社区签到按所选版块数计算，看帖、点赞、分享分别按 3、5、1 次计算。选中的版块用于签到和获取帖子，智能模式按剩余任务量取帖，手动模式沿用 `post_limit`。
+
 社区 ID：
 
 | ID | 社区 |
@@ -920,6 +923,7 @@ bbs:
 | `6` | 崩坏：星穹铁道 |
 | `8` | 绝区零 |
 | `9` | 崩坏：因缘精灵 |
+| `10` | 星布谷地 |
 
 ### 设备信息
 
@@ -983,17 +987,23 @@ captcha:
 | `channels[].api_key` | 自定义接口的 API Key，选填；填写后通过请求头 `X-API-Key` 发送，留空则不发送（仅 `custom`） |
 | `channels[].timeout` | 调用打码接口的超时时间，单位秒；`damagou` 默认 60，`custom` 默认 120 |
 
-打码狗的 `type` 默认不需要设置；识别困难时可以在配置文件中给该渠道补 `type: "1006"`，会增加积分消耗。
+打码狗的 `type` 默认不需要设置；识别困难时可以在配置文件中给该渠道补 `type: "1006"`，会增加积分消耗。该参数只对极验三代生效，四代会自动改用打码狗的四代识别接口。
 
 #### 自定义接口
 
-选择「自定义接口」后，项目会按固定规范调用你填写的打码服务：`GET {url}?gt=...&challenge=...`，按需通过请求头 `X-API-Key` 鉴权，响应为统一的 `code` / `message` / `request_id` / `data` 信封，`code = 0` 时取 `data.validate` 作为识别结果。完整的请求、响应与错误码规范见 [`miyouqian/webui/custom-captcha-api.md`](miyouqian/webui/custom-captcha-api.md)；在 Web 控制台选中「自定义接口」后，也可以点击「查看规范」在页面内阅读，或点击「复制规范」一键复制全文。
+选择「自定义接口」后，项目会按固定规范调用你填写的打码服务，并根据米游社返回的验证码自动判断极验版本：三代为 `GET {url}?version=3&gt=...&challenge=...`，四代为 `GET {url}?version=4&captcha_id=...&risk_type=...`；按需通过请求头 `X-API-Key` 鉴权，响应为统一的 `code` / `message` / `request_id` / `data` 信封，`code = 0` 时三代取 `data.validate`，四代取 `data.lot_number` / `captcha_output` / `pass_token` / `gen_time` 作为识别结果。完整的请求、响应与错误码规范见 [`miyouqian/webui/custom-captcha-api.md`](miyouqian/webui/custom-captcha-api.md)；在 Web 控制台选中「自定义接口」后，也可以点击「查看规范」在页面内阅读，或点击「复制规范」一键复制全文。
 
 调用时的处理方式：
 
 - `42901`（频率限制）、`50301` / `50302`（服务繁忙或排队超时）：按响应头 `Retry-After` 等待后用同一个验证码重试（服务端此时还没开始识别），等待超过 60 秒则不再等待；单次识别最多请求 3 次。
 - 其余非 `0` 的 `code`（包括 `50001` / `50000`）一律视为失败，不会在接口层重试：极验的验证码用过一次就作废，原样重发只会被秒拒。失败信息会带上 `code` 和 `request_id`（如有）写入日志，随后由下方的「重新获取验证码」流程处理。
 - `url` 按填写的完整地址原样请求，不会自动追加路径。`api_key` 会在配置变更日志中脱敏，请勿提交到公开仓库。
+
+开启验证码识别后，以下情况会自动打码：
+
+- 游戏签到、米游币任务（任务状态、签到、看帖、点赞、分享）、商品兑换等任何米游社接口返回 `1034`：调用 `createVerification` 获取验证码，识别并通过 `verifyVerification` 校验后，带上 `x-rpc-challenge` 重发原请求。这一步需要账号有 `stoken`。
+- 游戏签到返回内嵌风控（v3 的 `success = 1` + `gt` / `challenge`，或 v4 的 `is_risk = true` + `geetest_v4` / `v4_info`）：自动按版本识别并带上对应校验请求头重签。
+- 验证码登录要求人机验证（`x-rpc-aigis`）：先自动识别；未开启识别或识别失败时，再弹出官方验证窗口手动完成。
 
 识别、校验或提交失败时，会重新获取验证码并重试，最多执行 `max_retries` 次。
 如果打码狗识别接口返回错误且错误信息包含“余额”，任务会按失败状态通过已配置的推送渠道发送“打码狗余额不足”通知。
@@ -1074,14 +1084,19 @@ push:
       topic: ""
 ```
 
-### Server酱³
+### Server酱 Max（兼容旧版 Server酱³）
 
-注意：**Server酱³ 与 Server酱Turbo 是两套用户体系，SendKey 不通用**。本项目接的是 Server酱³（[sc3.ft07.com](https://sc3.ft07.com/)）。
+推荐接入新一代 **[Server酱 Max](https://max.ft07.com/)**（原 Server酱³ 已公告将于 2027 年 Q1 停止运营）。本项目按 SendKey 前缀自动路由：
+
+- **Server酱 Max（推荐）**：在 [Key 管理](https://max.ft07.com/keys) 获取 SendKey，形如 `scx-1234-XXXXXXXXXXXXXXXXXXXXXXXX`（**严格区分大小写**）。推送走新版 `POST https://<uid>.max.ft07.com/v1/send`，通过 `Authorization: Bearer <SendKey>` 鉴权，SendKey 不会出现在 URL 中；UID 自动从 SendKey 解析，留空即可（即使保留了旧版 UID 也不会触发域名不匹配）。
+- **旧版 Server酱³（兼容）**：仍支持 `sctp1234tXXXXXXXXXXXXXXXX` 格式，走 `POST https://<uid>.push.ft07.com/send/<sendkey>.send`。已在 Server酱 Max 开启[旧 Key 接管](https://doc.max.ft07.com/announcements/sc3-sunset/)的老用户可不改配置继续使用，后续直接换成新的 `scx-` SendKey 即可无缝切换。
+
+注意：Server酱 Max / Server酱³ 与 Server酱Turbo（`SCT...`）是不同的推送服务。
 
 需要填写：
 
-- **SendKey**：在 [SendKey 页面](https://sc3.ft07.com/sendkey) 获取，形如 `sctp1234tXXXXXXXXXXXXXXXX`
-- **UID**：**可以留空**。官方文档写明 uid 就在 SendKey 的 `sctp{uid}t` 前缀里，本项目会自动解析；只有解析不出来时才需要手填
+- **SendKey**：Server酱 Max 的 `scx-<uid>-<token>`（或旧版 Server酱³ 的 `sctp<uid>t...`）
+- **UID**：**可以留空**。`scx-` 与 `sctp` 均会自动解析 UID；仅旧版 `sctp` 解析不出时才需要手填
 
 示例：
 
@@ -1090,13 +1105,11 @@ push:
   channels:
     - provider: serverchan
       enable: true
-      sendkey: "sctp1234tXXXXXXXXXXXXXXXX"
+      sendkey: "scx-1234-XXXXXXXXXXXXXXXXXXXXXXXX"
       uid: ""
 ```
 
-推送地址为 `https://<uid>.push.ft07.com/send/<sendkey>.send`，用 `POST` + JSON 提交（`{"title": ..., "desp": ...}`，正文为 markdown，APP 内可渲染）。这样中文和换行都不需要手工 `urlencode`，也不会撞上 URL 长度限制。
-
-如果 HTTP 返回 200 但 `code` 不为 `0`（例如 SendKey 失效），控制台的「推送测试」会直接把这个错误信息显示出来。
+推送正文为 Markdown（App 内可渲染，超 32 KB 会自动安全截断）。如果 SendKey 失效、被停用或触发限流，控制台的「测试推送」会直接显示服务端返回的具体错误与重试等待时间（绝不泄露 SendKey）。
 
 ### Telegram
 
@@ -1273,6 +1286,24 @@ push:
 
 - 服务器地址的 `http` / `https` 要和实际访问方式一致。程序不会跟随重定向，如果你的反向代理会把 `http` 跳转到 `https`，推送会报“服务器返回了重定向”，把地址改成 `https://...` 即可。
 - 优先级超出 0-10 会按边界处理，留空或填了非数字则使用默认值 5。
+
+### MeoW
+
+需要填写：
+
+- 昵称（在 MeoW App 里设置的推送昵称，不能包含 `/`）
+
+示例：
+
+```yaml
+push:
+  channels:
+    - provider: meow
+      enable: true
+      nickname: "你的昵称"
+```
+
+消息正文使用纯文本格式。非会员有频率限制（1 条 / 3 秒、15 条 / 分钟），推送失败时返回的错误会写进推送结果和日志。
 
 ## 推荐使用流程
 
