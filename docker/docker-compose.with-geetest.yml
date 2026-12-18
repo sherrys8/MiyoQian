@@ -1,0 +1,65 @@
+# 米游签 + GeetestMYS 自建验证码求解组合栈
+#
+# 用法（在本目录，即 MiyoQian/docker 下执行）：
+#   cp geetest.env.example .env   然后填入自己的密钥
+#   docker compose -f docker-compose.with-geetest.yml up -d --build
+#
+# 放在本目录是为了让 compose 项目名沿用目录名 "docker"，
+# 与你原来那套 docker-compose.yml 的 docker_miyouqian_state 卷完全一致，
+# 已登录的账号凭证不会丢。若你的项目名不是 docker，删掉下面的 name: 并用 -p 指定。
+
+name: docker
+
+services:
+  miyouqian:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: miyouqian
+    restart: unless-stopped
+    init: true
+    ports:
+      # 默认只绑服务器回环：公网 VPS 上不要把控制台裸露到互联网。
+      # 局域网要直连的话在 .env 里写 MIYOUQIAN_BIND=0.0.0.0，或用宝塔反向代理指到 127.0.0.1:5890。
+      - "${MIYOUQIAN_BIND:-127.0.0.1}:5890:5890"
+    volumes:
+      - miyouqian_state:/app/state
+    environment:
+      - TZ=Asia/Shanghai
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      # 只用 service_started：求解服务挂了不应该阻塞签到（米游签调用失败会自己降级）
+      geetestmys:
+        condition: service_started
+
+  geetestmys:
+    build:
+      # 两个仓库在同一父目录时保持默认；否则在 .env 里设 GEETEST_DIR=/绝对路径/GeetestMYS
+      context: ${GEETEST_DIR:-../../GeetestMYS}
+      dockerfile: docker/Dockerfile
+    container_name: geetestmys
+    restart: unless-stopped
+    init: true
+    # 刻意不写 ports：8001 只在 compose 内部网络可达，宿主机和局域网都访问不到
+    environment:
+      - TZ=Asia/Shanghai
+      - GEETEST_API_KEYS=${GEETEST_API_KEY:?请先 cp geetest.env.example .env 并填入密钥}
+      - GEETEST_MAX_ATTEMPTS=${GEETEST_MAX_ATTEMPTS:-2}
+    read_only: true
+    tmpfs:
+      - /tmp
+    # onnxruntime 多线程推理需要一点共享内存，默认 64m 偏小
+    shm_size: 256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  miyouqian_state:

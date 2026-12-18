@@ -14,14 +14,17 @@ ENV PYTHONUNBUFFERED=1 \
     MIYOUQIAN_BUILD_COMMIT="${BUILD_COMMIT}" \
     MIYOUQIAN_BUILD_DATE="${BUILD_DATE}"
 
-# 安装固定版本 uv，避免 latest 变化导致构建结果不可预测
-COPY --from=ghcr.io/astral-sh/uv:0.7.3 /uv /usr/local/bin/uv
+# 安装固定版本 uv（改用 pip + 清华源，绕开 ghcr.io）
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple uv==0.7.3
 
 # 先复制依赖文件，利用 Docker 缓存层
 COPY pyproject.toml uv.lock ./
 
+ENV UV_HTTP_TIMEOUT=180
+ENV UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+
 # 安装依赖（不包含开发依赖）
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --no-dev --no-install-project
 
 # 复制项目源码
 COPY miyouqian/ ./miyouqian/
